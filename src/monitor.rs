@@ -259,6 +259,8 @@ pub(crate) fn nas_index_cycle_counts(
     use crate::nas_index::PathVerdict;
     let mut counts = NasIndexCycleCounts::default();
     let mut sizes = BTreeSet::new();
+    let mut identities = Vec::new();
+    let mut seeds = Vec::new();
     for record in manifest.records().values() {
         if let Some(size) = record
             .proofs
@@ -272,14 +274,14 @@ pub(crate) fn nas_index_cycle_counts(
             continue;
         };
         sizes.insert(size);
-        if let Some(mtime) = mtime
-            && index
-                .seed_hash_if_unchanged(&path, size, mtime, &sha)
-                .unwrap_or(false)
-        {
-            counts.seeded_from_proofs += 1;
+        if let Some(mtime) = mtime {
+            seeds.push((path.clone(), size, mtime, sha.clone()));
         }
-        match index.verdict(&path, size, &sha) {
+        identities.push((path, size, sha));
+    }
+    counts.seeded_from_proofs = index.seed_hashes_if_unchanged(&seeds).unwrap_or(0);
+    for (path, size, sha) in identities {
+        match index.indexed_verdict(&path, size, &sha) {
             Ok(PathVerdict::Exact) => {
                 counts.exact += 1;
                 if index

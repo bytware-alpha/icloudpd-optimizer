@@ -388,6 +388,57 @@ impl NasIndex {
         Ok(files)
     }
 
+    /// Verdict from the index alone, without touching the NAS. Used for
+    /// per-cycle counts; the delete gate uses [`NasIndex::verdict`].
+    pub fn indexed_verdict(
+        &self,
+        path: &Path,
+        size_bytes: u64,
+        sha256: &str,
+    ) -> Result<PathVerdict, NasIndexError> {
+        let Some(row) = self.lookup_path(path)? else {
+            return Ok(PathVerdict::Unindexed);
+        };
+        Ok(match row.sha256.as_deref() {
+            _ if row.size_bytes != size_bytes => PathVerdict::Conflict,
+            None => PathVerdict::Pending,
+            Some(found) if found == sha256 => PathVerdict::Exact,
+            Some(_) => PathVerdict::Conflict,
+        })
+    }
+
+    /// Seeds many proven hashes in one transaction; see
+    /// [`NasIndex::seed_hash_if_unchanged`]. Returns how many were seeded.
+    pub fn seed_hashes_if_unchanged(
+        &self,
+        seeds: &[(PathBuf, u64, u64, String)],
+    ) -> Result<u64, NasIndexError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut seeded = 0;
+        for (path, size, mtime_secs, sha) in seeds {
+            let row: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT size_bytes, mtime_nanos FROM files WHERE path=?1 AND sha256 IS NULL",
+                    [path.to_string_lossy()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((row_size, row_mtime)) = row else {
+                continue;
+            };
+            if row_size as u64 != *size || (row_mtime / 1_000_000_000) as u64 != *mtime_secs {
+                continue;
+            }
+            seeded += tx.execute(
+                "UPDATE files SET sha256=?2, hashed_at=?3 WHERE path=?1 AND sha256 IS NULL AND size_bytes=?4 AND mtime_nanos=?5",
+                params![path.to_string_lossy(), sha, now_unix_seconds() as i64, *size as i64, row_mtime],
+            )? as u64;
+        }
+        tx.commit()?;
+        Ok(seeded)
+    }
+
     /// Index verdict for one path against an expected size and hash.
     pub fn verdict(
         &self,
