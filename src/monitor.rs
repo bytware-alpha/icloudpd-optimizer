@@ -110,6 +110,79 @@ static ROLLING_NETWORK_PAUSED: AtomicBool = AtomicBool::new(false);
 /// Count of 429/503 responses. Each new one halves network concurrency.
 static NETWORK_THROTTLES: AtomicU64 = AtomicU64::new(0);
 
+/// Mirrors `MonitorConfig::mirror_wait_for_icloudpd_download` for the scan,
+/// so slot admission can tell a waiting asset from runnable work.
+static MIRROR_WAIT_FOR_ICLOUDPD: AtomicBool = AtomicBool::new(false);
+
+/// The HEIC iCloudPD downloads for an uploaded replacement, beside its RAW.
+pub(crate) fn icloudpd_sibling_heic(record: &AssetRecord) -> Option<PathBuf> {
+    let candidate = record
+        .raw_path
+        .parent()?
+        .join(format!("{}.HEIC", record.asset_id));
+    fs::symlink_metadata(&candidate).ok().map(|_| candidate)
+}
+
+/// A repairable mirror is runnable unless wait mode is on and iCloudPD has
+/// not downloaded the sibling HEIC yet.
+fn mirror_repair_runnable(record: &AssetRecord, wait_for_icloudpd: bool) -> bool {
+    !wait_for_icloudpd || icloudpd_sibling_heic(record).is_some()
+}
+
+/// Free bytes on the filesystem holding `path`, or `None` if unreadable.
+fn available_bytes_at(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stats = unsafe { stats.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+    Some(free)
+}
+
+/// True when a configured free-space floor blocks new conversions.
+pub(crate) fn conversion_blocked_by_disk(config: &MonitorConfig, available: Option<u64>) -> bool {
+    config.min_free_bytes_for_conversion > 0
+        && available.is_none_or(|free| free < config.min_free_bytes_for_conversion)
+}
+
+/// Removes the Mac-local working HEIC after a verified readback. Only a
+/// regular file inside `heic_output_dir` and outside every NAS root is
+/// removed; anything else is left alone.
+pub(crate) fn prune_local_heic(config: &MonitorConfig, record: &AssetRecord) -> Option<u64> {
+    let heic_path = record
+        .proofs
+        .get("heic")
+        .and_then(|heic| heic.get("heic_path"))
+        .and_then(Value::as_str)?;
+    let output_dir = fs::canonicalize(&config.heic_output_dir).ok()?;
+    let path = fs::canonicalize(heic_path).ok()?;
+    if !path.starts_with(&output_dir) {
+        return None;
+    }
+    let nas_roots = [
+        Some(&config.nas_root),
+        Some(&config.download_root),
+        config.mirror_root.as_ref(),
+    ];
+    for root in nas_roots.into_iter().flatten() {
+        if let Ok(root) = fs::canonicalize(root)
+            && path.starts_with(&root)
+        {
+            return None;
+        }
+    }
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    fs::remove_file(&path).ok()?;
+    Some(metadata.len())
+}
+
 fn clear_rolling_network_pause() {
     ROLLING_NETWORK_PAUSED.store(false, Ordering::Relaxed);
 }
@@ -324,6 +397,21 @@ pub struct MonitorConfig {
     /// NAS RAW re-hash still run afterwards; any failure deletes nothing.
     #[serde(default)]
     pub auto_approve_fully_gated: bool,
+    /// Never write a second HEIC copy to the NAS: the mirror proof is only
+    /// recorded once iCloudPD has downloaded the uploaded HEIC beside its RAW
+    /// (`<raw dir>/<asset id>.HEIC`, hash-checked; a mismatch fails, never
+    /// overwrites). Until then the asset waits and holds no lifecycle slot.
+    #[serde(default)]
+    pub mirror_wait_for_icloudpd_download: bool,
+    /// Remove the Mac-local working HEIC under `heic_output_dir` once the
+    /// uploaded copy has a verified remote readback. Requires
+    /// `mirror_wait_for_icloudpd_download`, because the NAS copy then comes
+    /// from iCloud, not from this file. Never touches the NAS.
+    #[serde(default)]
+    pub prune_local_heic_after_readback: bool,
+    /// Skip new conversions while `heic_output_dir` has less free space.
+    #[serde(default)]
+    pub min_free_bytes_for_conversion: u64,
     #[serde(default = "default_max_lifecycle_per_scan")]
     pub max_lifecycle_per_scan: usize,
     #[serde(default = "default_max_original_resolver_retries_per_scan")]
@@ -418,6 +506,9 @@ impl MonitorConfig {
             rolling_original_resolve_batch_multiplier:
                 default_rolling_original_resolve_batch_multiplier(),
             auto_approve_fully_gated: false,
+            mirror_wait_for_icloudpd_download: false,
+            prune_local_heic_after_readback: false,
+            min_free_bytes_for_conversion: 0,
             smb_url_authority_file: None,
             smb_url_authority_sha256: None,
             smb_expected_mount_root: None,
@@ -445,6 +536,13 @@ impl MonitorConfig {
     }
 
     pub fn validate(&self) -> Result<(), MonitorError> {
+        if self.prune_local_heic_after_readback && !self.mirror_wait_for_icloudpd_download {
+            return Err(MonitorError::InvalidConfig {
+                message:
+                    "prune_local_heic_after_readback requires mirror_wait_for_icloudpd_download"
+                        .to_string(),
+            });
+        }
         if self.schema_version != MONITOR_CONFIG_SCHEMA_VERSION {
             return Err(MonitorError::InvalidConfig {
                 message: format!(
@@ -817,6 +915,7 @@ pub fn run_monitor_once(
     clear_rolling_network_pause();
     clear_pending_monitor_failure_correlation();
     config.validate()?;
+    MIRROR_WAIT_FOR_ICLOUDPD.store(config.mirror_wait_for_icloudpd_download, Ordering::Relaxed);
     check_session_expiry(config, current_unix_seconds());
     let preclassified_state =
         if AssetStateStore::db_path_for_manifest(&config.manifest_path).exists() {
@@ -3400,6 +3499,18 @@ pub(crate) fn run_rolling_asset_remote_readback_with<
                 summary.remote_readbacks_verified =
                     summary.remote_readbacks_verified.saturating_add(1);
             }
+            if committed && config.prune_local_heic_after_readback {
+                let record = lock_shared(manifest, "rolling lifecycle manifest")?
+                    .get(asset_id)?
+                    .clone();
+                if let Some(bytes) = prune_local_heic(config, &record) {
+                    log_monitor_event(
+                        "local_heic_pruned",
+                        scan_started,
+                        json!({"asset_id": asset_id, "bytes": bytes}),
+                    );
+                }
+            }
             log_monitor_event(
                 "remote_readback_finished",
                 scan_started,
@@ -3902,6 +4013,21 @@ fn run_rolling_asset_conversion(
         };
         (snapshot, request)
     };
+    let available = available_bytes_at(&config.heic_output_dir);
+    if conversion_blocked_by_disk(config, available) {
+        conversion_reservations.release(asset_id)?;
+        log_monitor_event(
+            "conversion_skipped_disk_low",
+            current_unix_seconds(),
+            json!({
+                "asset_id": asset_id,
+                "reason_code": "disk_low",
+                "available_bytes": available,
+                "min_free_bytes": config.min_free_bytes_for_conversion,
+            }),
+        );
+        return Ok(RollingAssetStepOutcome::skipped());
+    }
     if !conversion_reservations.claim_conversion_attempt(asset_id, config, summary)? {
         return Ok(RollingAssetStepOutcome::skipped());
     }
@@ -4406,6 +4532,7 @@ fn rolling_asset_local_mirror_request(
     if remote_mutation_blocked(record)
         || record.state != State::UploadVerified
         || local_mirror_work_disposition(manifest, record) != LocalMirrorWorkDisposition::Repairable
+        || !mirror_repair_runnable(record, config.mirror_wait_for_icloudpd_download)
     {
         return Ok(None);
     }
@@ -5858,6 +5985,7 @@ fn record_local_mirrors(
             && record.state == State::UploadVerified
             && local_mirror_work_disposition(manifest, record)
                 == LocalMirrorWorkDisposition::Repairable
+            && mirror_repair_runnable(record, config.mirror_wait_for_icloudpd_download)
     });
     let mirror_root = config.mirror_root.as_ref().unwrap_or(&config.download_root);
     for chunk in asset_ids.chunks(config.jobs.max(1)) {
@@ -10560,7 +10688,9 @@ fn lifecycle_candidate_has_runnable_stage(
     match record.state {
         State::UploadVerified => match local_mirror_work_disposition(manifest, record) {
             LocalMirrorWorkDisposition::Current => auto_delete,
-            LocalMirrorWorkDisposition::Repairable => true,
+            LocalMirrorWorkDisposition::Repairable => {
+                mirror_repair_runnable(record, MIRROR_WAIT_FOR_ICLOUDPD.load(Ordering::Relaxed))
+            }
             LocalMirrorWorkDisposition::Blocked => false,
         },
         State::DeleteEligible | State::DeleteApproved => auto_delete,
@@ -21086,6 +21216,139 @@ printf '%s\n' "$workspace" >> '{}'
 
         assert_eq!(rolling.icloudpd_download_path, expected);
         assert_eq!(batch.icloudpd_download_path, expected);
+    }
+
+    fn wait_mode_fixture(
+        heic_bytes: &[u8],
+    ) -> (tempfile::TempDir, MonitorConfig, Manifest, String) {
+        let tempdir = tempfile::tempdir().expect("tempdir should be created");
+        let raw_root = tempdir.path().join("library");
+        fs::create_dir_all(&raw_root).unwrap();
+        let mut config = MonitorConfig::new(
+            &raw_root,
+            tempdir.path().join("manifest.json"),
+            tempdir.path().join("heic"),
+        );
+        config.mirror_root = Some(tempdir.path().join("mirror"));
+        config.mirror_wait_for_icloudpd_download = true;
+        let hash = format!("{:x}", Sha256::digest(heic_bytes));
+        let mut record = upload_verified_delete_ready_record("asset-a", &raw_root);
+        record.proofs.remove("icloudpd_local_mirror");
+        for proof_key in ["conversion", "heic"] {
+            record.proofs.get_mut(proof_key).unwrap()["heic_sha256"] = json!(hash);
+            record.proofs.get_mut(proof_key).unwrap()["size_bytes"] = json!(heic_bytes.len());
+        }
+        record.proofs.get_mut("upload").unwrap()["uploaded_heic_sha256"] = json!(hash);
+        let mut manifest = Manifest::new();
+        manifest.upsert_trusted(record);
+        (tempdir, config, manifest, hash)
+    }
+
+    #[test]
+    fn mirror_wait_mode_writes_no_second_copy_and_waits_without_holding_a_slot() {
+        let bytes = b"heic-bytes".to_vec();
+        let (tempdir, config, manifest, _hash) = wait_mode_fixture(&bytes);
+        let record = manifest.get("asset-a").unwrap().clone();
+        assert!(
+            !mirror_repair_runnable(&record, true),
+            "no iCloudPD copy yet: wait"
+        );
+        assert!(mirror_repair_runnable(&record, false));
+        assert!(
+            rolling_asset_local_mirror_request(&config, &manifest, "asset-a")
+                .unwrap()
+                .is_none(),
+            "wait mode never plans a copy into the optimizer mirror"
+        );
+
+        let sibling = record.raw_path.parent().unwrap().join("asset-a.HEIC");
+        let _ = &tempdir;
+        fs::write(&sibling, &bytes).unwrap();
+        assert!(mirror_repair_runnable(&record, true));
+        let request = rolling_asset_local_mirror_request(&config, &manifest, "asset-a")
+            .unwrap()
+            .expect("the iCloudPD copy is now present");
+        assert_eq!(request.icloudpd_download_path, sibling);
+        let proof = crate::local_mirror::ensure_icloudpd_local_mirror(request)
+            .expect("matching iCloudPD copy is reused");
+        assert_eq!(proof.icloudpd_download_path, sibling);
+        assert!(
+            !config.mirror_root.as_ref().unwrap().exists(),
+            "no second HEIC copy is written to the NAS"
+        );
+    }
+
+    #[test]
+    fn mirror_wait_mode_mismatched_icloudpd_copy_fails_and_is_never_overwritten() {
+        let bytes = b"heic-bytes".to_vec();
+        let (tempdir, config, manifest, _hash) = wait_mode_fixture(&bytes);
+        let sibling = tempdir.path().join("library").join("asset-a.HEIC");
+        fs::write(&sibling, b"other-byte").unwrap();
+        let request = rolling_asset_local_mirror_request(&config, &manifest, "asset-a")
+            .unwrap()
+            .expect("an iCloudPD copy exists");
+        assert!(crate::local_mirror::ensure_icloudpd_local_mirror(request).is_err());
+        assert_eq!(fs::read(&sibling).unwrap(), b"other-byte");
+        assert!(!config.mirror_root.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn prune_local_heic_removes_only_the_working_copy_inside_heic_output_dir() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let heic_dir = tempdir.path().join("heic");
+        let nas = tempdir.path().join("nas");
+        fs::create_dir_all(&heic_dir).unwrap();
+        fs::create_dir_all(&nas).unwrap();
+        let mut config = MonitorConfig::new(&nas, tempdir.path().join("manifest.json"), &heic_dir);
+        config.nas_root = nas.clone();
+        let local = heic_dir.join("a.HEIC");
+        fs::write(&local, b"12345").unwrap();
+        let mut record = AssetRecord::new("asset-a", nas.join("a.DNG"));
+        record
+            .proofs
+            .insert("heic".to_string(), json!({"heic_path": local}));
+        assert_eq!(prune_local_heic(&config, &record), Some(5));
+        assert!(!local.exists());
+
+        let on_nas = nas.join("a.HEIC");
+        fs::write(&on_nas, b"12345").unwrap();
+        record
+            .proofs
+            .insert("heic".to_string(), json!({"heic_path": on_nas}));
+        assert_eq!(prune_local_heic(&config, &record), None);
+        assert!(
+            on_nas.exists(),
+            "a file outside heic_output_dir is never removed"
+        );
+
+        config.heic_output_dir = nas.clone();
+        assert_eq!(
+            prune_local_heic(&config, &record),
+            None,
+            "heic_output_dir on a NAS root is never pruned"
+        );
+        assert!(on_nas.exists());
+
+        config.heic_output_dir = heic_dir;
+        config.prune_local_heic_after_readback = true;
+        config.mirror_wait_for_icloudpd_download = false;
+        assert!(
+            config.validate().is_err(),
+            "pruning requires the iCloudPD-copy mirror mode"
+        );
+    }
+
+    #[test]
+    fn disk_floor_blocks_conversion_only_when_configured() {
+        let mut config = MonitorConfig::new("/d", "/m.json", "/h");
+        assert!(!conversion_blocked_by_disk(&config, Some(1)));
+        config.min_free_bytes_for_conversion = 100;
+        assert!(conversion_blocked_by_disk(&config, Some(99)));
+        assert!(
+            conversion_blocked_by_disk(&config, None),
+            "unknown free space fails closed"
+        );
+        assert!(!conversion_blocked_by_disk(&config, Some(100)));
     }
 
     fn lifecycle_record(asset_id: &str, state: State) -> AssetRecord {
