@@ -85,9 +85,9 @@ use crate::upload::{
     CloudKitOriginalAssetResolveRequest, CloudKitOriginalAssetResolveTarget,
     CloudKitRecentlyDeletedProof, CloudKitUploadedHeicInitialState,
     CloudKitUploadedHeicInitialStateLookupMode, CloudKitUploadedHeicReadClient,
-    IcloudUploadRequest, ReqwestCloudKitDeleteTransport, ReqwestCloudKitReadTransport, UploadError,
+    ReqwestCloudKitDeleteTransport, ReqwestCloudKitReadTransport, UploadError,
     VerifiedUploadSource, build_upload_proof, load_cloudkit_delete_session, load_upload_session,
-    run_icloud_upload, validate_library_destination,
+    validate_library_destination,
 };
 use crate::workflow::{
     ConversionPerformanceInput, ConversionResultInput, ConversionSourceBinding,
@@ -128,6 +128,11 @@ pub(crate) struct UploadProofChildInput {
     /// private SharedSync destination validates exactly as in the parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_account_session_path: Option<PathBuf>,
+    /// Journal directory and capture tolerance for upload-then-move placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_placement_journal_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_tolerance_seconds: Option<u64>,
 }
 
 #[cfg(test)]
@@ -1167,6 +1172,10 @@ struct WorkflowUploadHeicArgs {
     session: PathBuf,
     #[arg(long, value_name = "PATH", hide = true)]
     own_account_session: Option<PathBuf>,
+    #[arg(long, value_name = "PATH", hide = true)]
+    shared_placement_journal: Option<PathBuf>,
+    #[arg(long, value_name = "SECONDS", hide = true)]
+    capture_tolerance_seconds: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -1617,17 +1626,24 @@ fn run_upload_proof_child_protocol<R: Read, W: Write>(
     if let Some(own) = &input.own_account_session_path {
         crate::upload::register_own_account_from_primary_session(own)?;
     }
+    register_shared_placement_from_args(
+        input.shared_placement_journal_dir.clone(),
+        input.capture_tolerance_seconds,
+    )?;
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &input.asset_id)?;
     let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?.with_capture_time(
         crate::workflow::source_capture_unix_seconds(&manifest, &input.asset_id),
     );
     load_upload_session(&input.session_path)?;
     let destination = upload_destination_for_asset(&manifest, &input.asset_id)?;
-    let response = run_icloud_upload(&IcloudUploadRequest {
-        session_path: input.session_path,
-        heic_source,
-        destination,
-    })?;
+    let response = crate::shared_placement::upload_verified_heic_for_destination(
+        &manifest,
+        &input.asset_id,
+        &heic,
+        &heic_source,
+        &input.session_path,
+        &destination,
+    )?;
     serde_json::to_writer(
         &mut *writer,
         &UploadProofChildResponse {
@@ -1637,6 +1653,21 @@ fn run_upload_proof_child_protocol<R: Read, W: Write>(
         },
     )?;
     writeln!(writer)?;
+    Ok(())
+}
+
+fn register_shared_placement_from_args(
+    journal_dir: Option<PathBuf>,
+    capture_tolerance_seconds: Option<u64>,
+) -> Result<(), CliError> {
+    if let Some(journal_dir) = journal_dir {
+        crate::shared_placement::register_shared_placement_lane(
+            crate::shared_placement::SharedPlacementLane {
+                journal_dir,
+                capture_tolerance_seconds: capture_tolerance_seconds.unwrap_or(2),
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -1678,6 +1709,7 @@ fn run_stats<W: Write>(args: StatsArgs, writer: &mut W) -> Result<(), CliError> 
         text.push('\n');
     }
     let log_stats = crate::stats::log_stats(text.lines(), now.saturating_sub(window));
+    let purge = crate::stats::purge_totals(text.lines(), None);
     let stall_after = crate::stats::parse_since(&args.stall_after).unwrap_or(7_200);
     let alerts = crate::stats::health_alerts(&log_stats, now, stall_after);
     serde_json::to_writer_pretty(
@@ -1687,6 +1719,7 @@ fn run_stats<W: Write>(args: StatsArgs, writer: &mut W) -> Result<(), CliError> 
             "window": args.since,
             "manifest": manifest_stats,
             "logs": log_stats,
+            "recently_deleted_purge": purge,
             "health": {"ok": alerts.is_empty(), "alerts": alerts},
         }),
     )?;
@@ -9233,6 +9266,8 @@ mod upload_proof_child_protocol_tests {
             expected_record_sha256: upload_proof_child_record_sha256(record).unwrap(),
             session_path: session_path.to_path_buf(),
             own_account_session_path: None,
+            shared_placement_journal_dir: None,
+            capture_tolerance_seconds: None,
         }
     }
 
@@ -11324,6 +11359,10 @@ fn workflow_upload_heic(args: WorkflowUploadHeicArgs) -> Result<(), CliError> {
     if let Some(own) = &args.own_account_session {
         crate::upload::register_own_account_from_primary_session(own)?;
     }
+    register_shared_placement_from_args(
+        args.shared_placement_journal.clone(),
+        args.capture_tolerance_seconds,
+    )?;
     let mut manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let baseline = manifest.clone();
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &args.asset_id)?;
@@ -11332,11 +11371,14 @@ fn workflow_upload_heic(args: WorkflowUploadHeicArgs) -> Result<(), CliError> {
     );
     load_upload_session(&args.session)?;
     let destination = upload_destination_for_asset(&manifest, &args.asset_id)?;
-    let response = run_icloud_upload(&IcloudUploadRequest {
-        session_path: args.session,
-        heic_source,
-        destination,
-    })?;
+    let response = crate::shared_placement::upload_verified_heic_for_destination(
+        &manifest,
+        &args.asset_id,
+        &heic,
+        &heic_source,
+        &args.session,
+        &destination,
+    )?;
     let proof = build_upload_proof(&heic, &response)?;
     record_upload_proof(&mut manifest, &args.asset_id, proof)?;
     save_manifest_changes(&baseline, &manifest, &args.manifest)
@@ -11349,6 +11391,10 @@ fn workflow_upload_heic_proof<W: Write>(
     if let Some(own) = &args.own_account_session {
         crate::upload::register_own_account_from_primary_session(own)?;
     }
+    register_shared_placement_from_args(
+        args.shared_placement_journal.clone(),
+        args.capture_tolerance_seconds,
+    )?;
     let manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &args.asset_id)?;
     let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?.with_capture_time(
@@ -11356,11 +11402,14 @@ fn workflow_upload_heic_proof<W: Write>(
     );
     load_upload_session(&args.session)?;
     let destination = upload_destination_for_asset(&manifest, &args.asset_id)?;
-    let response = run_icloud_upload(&IcloudUploadRequest {
-        session_path: args.session,
-        heic_source,
-        destination,
-    })?;
+    let response = crate::shared_placement::upload_verified_heic_for_destination(
+        &manifest,
+        &args.asset_id,
+        &heic,
+        &heic_source,
+        &args.session,
+        &destination,
+    )?;
     let proof = build_upload_proof(&heic, &response)?;
     write_upload_proof_output(writer, &proof, &response.timings)
 }

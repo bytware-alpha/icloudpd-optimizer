@@ -164,6 +164,48 @@ pub struct LogStats {
 
 const TRACKED_HTTP: [&str; 7] = ["401", "403", "413", "421", "429", "500", "503"];
 
+/// Totals of `recently_deleted_purged` events, counted once per purged record.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PurgeTotals {
+    pub purged_assets: u64,
+    pub purged_bytes: u64,
+    pub purged_raw_bytes: u64,
+}
+
+/// Sums Recently Deleted purge events, optionally for one library only.
+pub fn purge_totals<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    library: Option<&str>,
+) -> PurgeTotals {
+    let mut seen = BTreeSet::new();
+    let mut totals = PurgeTotals::default();
+    for line in lines {
+        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if event.get("event").and_then(Value::as_str) != Some("recently_deleted_purged") {
+            continue;
+        }
+        let fields = event.get("fields").cloned().unwrap_or(Value::Null);
+        let event_library = fields.get("library").and_then(Value::as_str).unwrap_or("");
+        if library.is_some_and(|wanted| wanted != event_library) {
+            continue;
+        }
+        let record = fields
+            .get("record_name")
+            .or_else(|| fields.get("asset_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if record.is_empty() || !seen.insert(format!("{event_library}/{record}")) {
+            continue;
+        }
+        totals.purged_assets += 1;
+        totals.purged_bytes += fields.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        totals.purged_raw_bytes += fields.get("raw_bytes").and_then(Value::as_u64).unwrap_or(0);
+    }
+    totals
+}
+
 pub fn reason_code(error: &str) -> String {
     let lowered = error.to_ascii_lowercase();
     for code in TRACKED_HTTP {
@@ -572,6 +614,34 @@ mod tests {
         assert_eq!(stats.upload_verified_without_readback, 1);
         assert_eq!(stats.total_assets, 5);
         assert_eq!(stats.state_counts["deleted"], 2);
+    }
+
+    #[test]
+    fn purge_totals_count_each_record_once_per_library() {
+        let lines = [
+            json!({"event":"recently_deleted_purged","at_unix_seconds":1,"fields":{"library":"main","record_name":"A","bytes":100,"raw_bytes":80}}).to_string(),
+            json!({"event":"recently_deleted_purged","at_unix_seconds":2,"fields":{"library":"main","record_name":"A","bytes":100,"raw_bytes":80}}).to_string(),
+            json!({"event":"recently_deleted_purged","at_unix_seconds":3,"fields":{"library":"main","record_name":"B","bytes":50,"raw_bytes":40}}).to_string(),
+            json!({"event":"recently_deleted_purged","at_unix_seconds":4,"fields":{"library":"shared","record_name":"C","bytes":7,"raw_bytes":5}}).to_string(),
+            json!({"event":"recently_deleted_purge_started","at_unix_seconds":5,"fields":{"library":"main","candidates":3}}).to_string(),
+            "not json".to_string(),
+        ];
+        let main = purge_totals(lines.iter().map(String::as_str), Some("main"));
+        assert_eq!(
+            main,
+            PurgeTotals {
+                purged_assets: 2,
+                purged_bytes: 150,
+                purged_raw_bytes: 120
+            }
+        );
+        let shared = purge_totals(lines.iter().map(String::as_str), Some("shared"));
+        assert_eq!((shared.purged_assets, shared.purged_bytes), (1, 7));
+        let all = purge_totals(lines.iter().map(String::as_str), None);
+        assert_eq!(
+            (all.purged_assets, all.purged_bytes, all.purged_raw_bytes),
+            (3, 157, 125)
+        );
     }
 
     #[test]

@@ -95,7 +95,7 @@ fn register_own_account(identity: (String, String)) -> Result<(), UploadError> {
 }
 
 /// True only for a private-scope SharedSync zone owned by the registered account.
-fn owned_shared_sync_in_private_scope(destination: &CloudKitLibraryDestination) -> bool {
+pub(crate) fn owned_shared_sync_in_private_scope(destination: &CloudKitLibraryDestination) -> bool {
     destination.database_scope == CloudKitDatabaseScope::Private
         && destination.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
         && matches!(
@@ -312,6 +312,9 @@ pub struct UploadCookie {
 pub struct UploadSession {
     pub dsid: String,
     pub photosupload_url: Url,
+    /// Shared Library service, used only to move an uploaded PrimarySync
+    /// HEIC into an owned SharedSync zone.
+    pub sharedlibrary_url: Option<Url>,
     pub cookies: Vec<UploadCookie>,
     pub local_time_zone_id: String,
     pub time_zone_offset_minutes: i32,
@@ -5734,6 +5737,8 @@ pub fn build_upload_proof(
 struct RawUploadSession {
     dsid: Option<String>,
     photosupload_url: Option<String>,
+    #[serde(default)]
+    sharedlibrary_url: Option<String>,
     webservices: Option<RawWebServices>,
     cookies: Option<Vec<RawCookie>>,
     local_time_zone_id: Option<String>,
@@ -5745,6 +5750,17 @@ struct RawUploadSession {
 impl RawUploadSession {
     fn validate(self) -> Result<UploadSession, UploadError> {
         let dsid = validate_dsid(self.dsid)?;
+        let sharedlibrary_url = self
+            .sharedlibrary_url
+            .clone()
+            .or_else(|| {
+                self.webservices
+                    .as_ref()
+                    .and_then(|webservices| webservices.sharedlibrary.as_ref())
+                    .and_then(|sharedlibrary| sharedlibrary.url.clone())
+            })
+            .map(|url| validate_sharedlibrary_url(&url))
+            .transpose()?;
         let photosupload_url = self
             .photosupload_url
             .or_else(|| {
@@ -5795,6 +5811,7 @@ impl RawUploadSession {
         Ok(UploadSession {
             dsid,
             photosupload_url,
+            sharedlibrary_url,
             cookies,
             local_time_zone_id,
             time_zone_offset_minutes,
@@ -5941,6 +5958,8 @@ impl RawCloudKitQueryParam {
 struct RawWebServices {
     photosupload: Option<RawServiceUrl>,
     ckdatabasews: Option<RawServiceUrl>,
+    #[serde(default)]
+    sharedlibrary: Option<RawServiceUrl>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5961,6 +5980,223 @@ impl RawCookie {
         let cookie = UploadCookie { name, value };
         validate_cloudkit_cookie(&cookie)?;
         Ok(cookie)
+    }
+}
+
+fn validate_sharedlibrary_url(raw_url: &str) -> Result<Url, UploadError> {
+    let url = Url::parse(raw_url).map_err(|_| {
+        UploadError::InvalidSession("sharedlibrary_url must be an absolute HTTPS URL".to_string())
+    })?;
+    if url.scheme() != "https" {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url must use https".to_string(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url must not include credentials".to_string(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url must not include query or fragment".to_string(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| {
+            UploadError::InvalidSession("sharedlibrary_url host is required".to_string())
+        })?
+        .to_ascii_lowercase();
+    let apple_host = host == "sharedlibrary.icloud.com"
+        || host.ends_with("-sharedlibrary.icloud.com")
+        || host == "sharedlibrary.icloud.com.cn"
+        || host.ends_with("-sharedlibrary.icloud.com.cn");
+    if !apple_host {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url host is not an Apple Shared Library host".to_string(),
+        ));
+    }
+    if !url.path().trim_end_matches('/').is_empty() {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url path must be empty or /".to_string(),
+        ));
+    }
+    Ok(url)
+}
+
+/// A PrimarySync CPLMaster/CPLAsset pair to move into a SharedSync zone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharedLibraryMoveRequest {
+    pub origin_destination: CloudKitLibraryDestination,
+    pub target_destination: CloudKitLibraryDestination,
+    pub origin_cpl_master: String,
+    pub origin_cpl_asset: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SharedLibraryMoveOutcome {
+    pub target_cpl_master: String,
+    pub target_cpl_asset: String,
+}
+
+fn validate_shared_library_move_request(
+    request: &SharedLibraryMoveRequest,
+) -> Result<(), UploadError> {
+    if request.origin_destination.zone_name != PRIMARY_SYNC_ZONE
+        || request.origin_destination.database_scope != CloudKitDatabaseScope::Private
+    {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move origin must be PrimarySync",
+        ));
+    }
+    let target = &request.target_destination;
+    let shared_target = target.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+        && (target.database_scope == CloudKitDatabaseScope::Shared
+            || owned_shared_sync_in_private_scope(target));
+    if !shared_target || target.owner_record_name.is_none() {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move destination must be an owned SharedSync zone",
+        ));
+    }
+    for (value, label) in [
+        (&request.origin_cpl_master, "origin CPLMaster"),
+        (&request.origin_cpl_asset, "origin CPLAsset"),
+    ] {
+        if value.trim().is_empty() {
+            return Err(UploadError::InvalidPhotosUploadResponse(label));
+        }
+        reject_cloudkit_identity_chars(value, label)?;
+    }
+    Ok(())
+}
+
+/// Same wire shape the August SharedSync runs used.
+pub fn sharedlibrary_move_payload(
+    request: &SharedLibraryMoveRequest,
+) -> Result<Value, UploadError> {
+    validate_shared_library_move_request(request)?;
+    let origin = CloudKitLibraryDestination::primary_sync();
+    Ok(json!({
+        "originZoneId": origin.zone_id_payload(),
+        "destinationZoneId": request.target_destination.zone_id_payload(),
+        "operations": [
+            {"originRecordId": request.origin_cpl_master},
+            {"originRecordId": request.origin_cpl_asset},
+        ],
+    }))
+}
+
+pub fn parse_shared_library_move_response(
+    response: &Value,
+    request: &SharedLibraryMoveRequest,
+) -> Result<SharedLibraryMoveOutcome, UploadError> {
+    validate_shared_library_move_request(request)?;
+    if response
+        .get("batchError")
+        .is_some_and(|batch_error| !batch_error.is_null())
+    {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move response contains batchError",
+        ));
+    }
+    let operations = response.get("operations").and_then(Value::as_array).ok_or(
+        UploadError::InvalidPhotosUploadResponse("shared move response missing operations"),
+    )?;
+    if operations.len() != 2 {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move response must contain exactly two operations",
+        ));
+    }
+    let mut target_cpl_master = None;
+    let mut target_cpl_asset = None;
+    for operation in operations {
+        let moved = operation
+            .get("movedRecord")
+            .and_then(Value::as_object)
+            .ok_or(UploadError::InvalidPhotosUploadResponse(
+                "shared move response operation missing movedRecord",
+            ))?;
+        let code = moved
+            .get("serverErrorCode")
+            .ok_or(UploadError::InvalidPhotosUploadResponse(
+                "shared move response movedRecord missing serverErrorCode",
+            ))?;
+        if !code.is_null()
+            && code.as_i64() != Some(0)
+            && !matches!(code.as_str(), Some("") | Some("0"))
+        {
+            return Err(UploadError::InvalidPhotosUploadResponse(
+                "shared move response contains a server error",
+            ));
+        }
+        let record_type = moved.get("recordType").and_then(Value::as_str).ok_or(
+            UploadError::InvalidPhotosUploadResponse(
+                "shared move response movedRecord missing recordType",
+            ),
+        )?;
+        let record_name = moved
+            .get("recordName")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(UploadError::InvalidPhotosUploadResponse(
+                "shared move response movedRecord missing recordName",
+            ))?;
+        reject_cloudkit_identity_chars(record_name, "moved recordName")?;
+        match record_type {
+            "CPLMaster" if target_cpl_master.is_none() => {
+                target_cpl_master = Some(record_name.to_string())
+            }
+            "CPLAsset" if target_cpl_asset.is_none() => {
+                target_cpl_asset = Some(record_name.to_string())
+            }
+            "CPLMaster" | "CPLAsset" => {
+                return Err(UploadError::InvalidPhotosUploadResponse(
+                    "shared move response contains duplicate moved records",
+                ));
+            }
+            _ => {}
+        }
+    }
+    match (target_cpl_master, target_cpl_asset) {
+        (Some(target_cpl_master), Some(target_cpl_asset)) => Ok(SharedLibraryMoveOutcome {
+            target_cpl_master,
+            target_cpl_asset,
+        }),
+        _ => Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move response did not return both CPLMaster and CPLAsset",
+        )),
+    }
+}
+
+impl ReqwestPhotosUploadTransport {
+    /// POST {sharedlibrary_url}/sharedlibrary/move?dsid=..., the call the
+    /// August SharedSync pipeline used.
+    pub fn post_shared_library_move(
+        &mut self,
+        session: &UploadSession,
+        request: &SharedLibraryMoveRequest,
+    ) -> Result<SharedLibraryMoveOutcome, UploadError> {
+        let mut url = session.sharedlibrary_url.clone().ok_or_else(|| {
+            UploadError::InvalidSession(
+                "sharedlibrary_url is required for SharedSync moves".to_string(),
+            )
+        })?;
+        url.set_path("/sharedlibrary/move");
+        url.set_query(Some(&format!("dsid={}", session.dsid)));
+        let response = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .header(reqwest::header::COOKIE, cookie_header(session)?)
+            .body(sharedlibrary_move_payload(request)?.to_string())
+            .send()
+            .map_err(|source| UploadError::Network {
+                operation: "sharedlibrary_move",
+                source,
+            })?;
+        let value = read_json_response(response, "sharedlibrary_move")?;
+        parse_shared_library_move_response(&value, request)
     }
 }
 
@@ -6827,6 +7063,7 @@ mod tests {
             cookies: vec![],
             local_time_zone_id: "UTC".to_owned(),
             time_zone_offset_minutes: 0,
+            sharedlibrary_url: None,
         };
         let mut client = PhotosUploadClient::new(RecordingUploadTransport::default());
         let expected_hash = format!("{:x}", Sha256::digest(&bytes));
@@ -6898,6 +7135,7 @@ mod tests {
             cookies: vec![],
             local_time_zone_id: "UTC".to_owned(),
             time_zone_offset_minutes: 0,
+            sharedlibrary_url: None,
         };
         let mut transport = OnceTransport { calls: 0 };
         let error = PhotosUploadClient::new(&mut transport)
@@ -8191,5 +8429,86 @@ mod batch_reconciliation_performance_tests {
 
         assert_eq!(page.matches.len(), COUNT);
         assert_eq!(page.observation_increments.len(), COUNT);
+    }
+}
+
+#[cfg(test)]
+mod shared_library_move_tests {
+    use super::*;
+
+    fn request() -> SharedLibraryMoveRequest {
+        SharedLibraryMoveRequest {
+            origin_destination: CloudKitLibraryDestination::primary_sync(),
+            target_destination: CloudKitLibraryDestination {
+                database_scope: CloudKitDatabaseScope::Shared,
+                zone_name: "SharedSync-ABC".to_string(),
+                owner_record_name: Some("_owner".to_string()),
+            },
+            origin_cpl_master: "master-1".to_string(),
+            origin_cpl_asset: "asset-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn move_payload_matches_the_shared_library_wire_shape() {
+        let payload = sharedlibrary_move_payload(&request()).unwrap();
+        assert_eq!(payload["originZoneId"]["zoneName"], "PrimarySync");
+        assert_eq!(payload["destinationZoneId"]["zoneName"], "SharedSync-ABC");
+        assert_eq!(payload["destinationZoneId"]["ownerRecordName"], "_owner");
+        assert_eq!(payload["operations"][0]["originRecordId"], "master-1");
+        assert_eq!(payload["operations"][1]["originRecordId"], "asset-1");
+    }
+
+    #[test]
+    fn move_request_must_go_from_primary_to_an_owned_shared_zone() {
+        let mut backwards = request();
+        std::mem::swap(
+            &mut backwards.origin_destination,
+            &mut backwards.target_destination,
+        );
+        assert!(sharedlibrary_move_payload(&backwards).is_err());
+        let mut ownerless = request();
+        ownerless.target_destination.owner_record_name = None;
+        assert!(sharedlibrary_move_payload(&ownerless).is_err());
+        let mut same = request();
+        same.target_destination = CloudKitLibraryDestination::primary_sync();
+        assert!(sharedlibrary_move_payload(&same).is_err());
+    }
+
+    #[test]
+    fn move_response_requires_both_records_without_errors() {
+        let ok = serde_json::json!({"operations": [
+            {"movedRecord": {"recordType": "CPLMaster", "recordName": "m2", "serverErrorCode": null}},
+            {"movedRecord": {"recordType": "CPLAsset", "recordName": "a2", "serverErrorCode": null}},
+        ]});
+        let outcome = parse_shared_library_move_response(&ok, &request()).unwrap();
+        assert_eq!(outcome.target_cpl_master, "m2");
+        assert_eq!(outcome.target_cpl_asset, "a2");
+
+        let failed = serde_json::json!({"operations": [
+            {"movedRecord": {"recordType": "CPLMaster", "recordName": "m2", "serverErrorCode": "QUOTA"}},
+            {"movedRecord": {"recordType": "CPLAsset", "recordName": "a2", "serverErrorCode": null}},
+        ]});
+        assert!(parse_shared_library_move_response(&failed, &request()).is_err());
+        let one = serde_json::json!({"operations": [
+            {"movedRecord": {"recordType": "CPLAsset", "recordName": "a2", "serverErrorCode": null}},
+        ]});
+        assert!(parse_shared_library_move_response(&one, &request()).is_err());
+        let batch = serde_json::json!({"batchError": {"code": 1}, "operations": []});
+        assert!(parse_shared_library_move_response(&batch, &request()).is_err());
+    }
+
+    #[test]
+    fn sharedlibrary_url_must_be_the_bare_apple_service() {
+        assert!(validate_sharedlibrary_url("https://sharedlibrary.icloud.com").is_ok());
+        for bad in [
+            "http://sharedlibrary.icloud.com",
+            "https://sharedlibrary.example.com",
+            "https://sharedlibrary.icloud.com/x",
+            "https://sharedlibrary.icloud.com?dsid=1",
+            "https://user:pw@sharedlibrary.icloud.com",
+        ] {
+            assert!(validate_sharedlibrary_url(bad).is_err(), "{bad}");
+        }
     }
 }

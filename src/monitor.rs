@@ -448,6 +448,25 @@ fn clear_rolling_network_pause() {
     ROLLING_NETWORK_PAUSED.store(false, Ordering::Relaxed);
 }
 
+/// Tests that set and observe the process-wide pause hold this, so a scan
+/// starting in a parallel test cannot clear the pause underneath them.
+#[cfg(test)]
+pub(crate) static ROLLING_PAUSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn rolling_pause_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    ROLLING_PAUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The scan-start reset. Under test it waits for any test holding the pause.
+fn clear_rolling_network_pause_at_scan_start() {
+    #[cfg(test)]
+    let _guard = rolling_pause_test_guard();
+    clear_rolling_network_pause();
+}
+
 fn pause_rolling_network() {
     ROLLING_NETWORK_PAUSED.store(true, Ordering::Relaxed);
 }
@@ -635,6 +654,10 @@ pub struct MonitorConfig {
     /// shared library). Any other private-scope SharedSync zone stays refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_delete_session_path: Option<PathBuf>,
+    /// Event log of the Recently Deleted purge; its totals for this lane's
+    /// library are copied into the stats file after each scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_events_path: Option<PathBuf>,
     /// Library zone this lane reads, uploads to, and deletes from. When set,
     /// the lane binds the one consolidated account session in
     /// `delete_session_path` to this zone instead of trusting the zone baked
@@ -774,6 +797,7 @@ impl MonitorConfig {
             upload_session_path: None,
             delete_session_path: None,
             primary_delete_session_path: None,
+            purge_events_path: None,
             library: None,
             delete_approval_path: None,
             network_concurrency: None,
@@ -960,6 +984,20 @@ impl MonitorConfig {
                     ),
                 }
             })?;
+            let journal_dir = self
+                .manifest_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("shared-placement-journal");
+            crate::shared_placement::register_shared_placement_lane(
+                crate::shared_placement::SharedPlacementLane {
+                    journal_dir,
+                    capture_tolerance_seconds: self.capture_tolerance_seconds,
+                },
+            )
+            .map_err(|error| MonitorError::InvalidConfig {
+                message: format!("shared placement lane is not usable: {error}"),
+            })?;
         }
         if let Some(library) = &self.library {
             crate::upload::validate_library_destination(library).map_err(|_| {
@@ -1117,6 +1155,38 @@ pub struct MonitorStats {
     pub failed_records: u64,
     #[serde(default)]
     pub pending_records: u64,
+    /// Recently Deleted records this lane's library purged after a verified delete.
+    #[serde(default)]
+    pub recently_deleted_purged_assets: u64,
+    /// Bytes those purges released from iCloud storage (all resources).
+    #[serde(default)]
+    pub recently_deleted_purged_bytes: u64,
+    /// The RAW share of those bytes.
+    #[serde(default)]
+    pub recently_deleted_purged_raw_bytes: u64,
+}
+
+/// `main` or `shared`, matching the purge tool's library label.
+fn purge_library_label(config: &MonitorConfig) -> &'static str {
+    match &config.library {
+        Some(library) if library.zone_name.starts_with("SharedSync") => "shared",
+        _ => "main",
+    }
+}
+
+/// Copies purge totals into the stats. A missing or unreadable log leaves the
+/// last known totals in place rather than reporting zero.
+fn refresh_purge_totals(stats: &mut MonitorStats, config: &MonitorConfig) {
+    let Some(path) = &config.purge_events_path else {
+        return;
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let totals = crate::stats::purge_totals(text.lines(), Some(purge_library_label(config)));
+    stats.recently_deleted_purged_assets = totals.purged_assets;
+    stats.recently_deleted_purged_bytes = totals.purged_bytes;
+    stats.recently_deleted_purged_raw_bytes = totals.purged_raw_bytes;
 }
 
 impl MonitorStats {
@@ -1236,7 +1306,7 @@ pub fn run_monitor_once(
     config: &MonitorConfig,
     guard: &mut MonitorRunGuard,
 ) -> Result<MonitorScanSummary, MonitorError> {
-    clear_rolling_network_pause();
+    clear_rolling_network_pause_at_scan_start();
     clear_pending_monitor_failure_correlation();
     config.validate()?;
     MIRROR_WAIT_FOR_ICLOUDPD.store(config.mirror_wait_for_icloudpd_download, Ordering::Relaxed);
@@ -1590,6 +1660,7 @@ pub fn run_monitor_once(
     summary.failed_records = metrics.failed_records;
     summary.pending_records = metrics.pending_records;
     stats.apply_scan(&summary);
+    refresh_purge_totals(&mut stats, config);
     stats.save_atomic(&config.stats_path)?;
     log_monitor_event(
         "scan_finished",
@@ -6314,6 +6385,10 @@ fn run_upload_proof_direct_child_response_executable_with_timeout(
         })?,
         session_path: session_path.to_path_buf(),
         own_account_session_path: crate::upload::own_account_session_path(),
+        shared_placement_journal_dir: crate::shared_placement::shared_placement_lane()
+            .map(|lane| lane.journal_dir),
+        capture_tolerance_seconds: crate::shared_placement::shared_placement_lane()
+            .map(|lane| lane.capture_tolerance_seconds),
     })
     .map_err(|source| MonitorError::CommandFailed {
         program: "icloudpd-optimizer",
@@ -6346,6 +6421,13 @@ fn run_upload_proof_child_executable_with_timeout(
         .arg(session_path);
     if let Some(own) = crate::upload::own_account_session_path() {
         command.arg("--own-account-session").arg(own);
+    }
+    if let Some(lane) = crate::shared_placement::shared_placement_lane() {
+        command
+            .arg("--shared-placement-journal")
+            .arg(lane.journal_dir)
+            .arg("--capture-tolerance-seconds")
+            .arg(lane.capture_tolerance_seconds.to_string());
     }
 
     let output = run_upload_child_with_timeout(asset_id, command, timeout_seconds)?;
@@ -28142,6 +28224,7 @@ mod per_photo_hold_scheduling_tests {
 
     #[test]
     fn auth_pause_skips_the_next_upload_without_opening_another_request() {
+        let _pause_guard = rolling_pause_test_guard();
         clear_rolling_network_pause();
         pause_rolling_network();
         let tempdir = tempfile::tempdir().unwrap();
@@ -28181,6 +28264,7 @@ mod per_photo_hold_scheduling_tests {
 
     #[test]
     fn auth_pause_skips_later_original_asset_resolution_without_a_session() {
+        let _pause_guard = rolling_pause_test_guard();
         clear_rolling_network_pause();
         pause_rolling_network();
         let tempdir = tempfile::tempdir().unwrap();
