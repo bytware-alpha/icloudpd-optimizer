@@ -6072,14 +6072,22 @@ fn validate_shared_library_move_request(
 }
 
 /// Same wire shape the August SharedSync runs used.
+/// The Shared Library service names zones with their CloudKit zone type.
+fn sharedlibrary_move_zone_id(destination: &CloudKitLibraryDestination) -> Value {
+    let mut zone_id = destination.zone_id_payload();
+    if let Value::Object(fields) = &mut zone_id {
+        fields.insert("zoneType".to_string(), json!("REGULAR_CUSTOM_ZONE"));
+    }
+    zone_id
+}
+
 pub fn sharedlibrary_move_payload(
     request: &SharedLibraryMoveRequest,
 ) -> Result<Value, UploadError> {
     validate_shared_library_move_request(request)?;
-    let origin = CloudKitLibraryDestination::primary_sync();
     Ok(json!({
-        "originZoneId": origin.zone_id_payload(),
-        "destinationZoneId": request.target_destination.zone_id_payload(),
+        "originZoneId": sharedlibrary_move_zone_id(&request.origin_destination),
+        "destinationZoneId": sharedlibrary_move_zone_id(&request.target_destination),
         "operations": [
             {"originRecordId": request.origin_cpl_master},
             {"originRecordId": request.origin_cpl_asset},
@@ -6196,6 +6204,10 @@ impl ReqwestPhotosUploadTransport {
                 source,
             })?;
         let value = read_json_response(response, "sharedlibrary_move")?;
+        if let Some(batch_error) = value.get("batchError").filter(|error| !error.is_null()) {
+            let detail: String = batch_error.to_string().chars().take(400).collect();
+            eprintln!("sharedlibrary_move batchError: {detail}");
+        }
         parse_shared_library_move_response(&value, request)
     }
 }
@@ -8438,7 +8450,10 @@ mod shared_library_move_tests {
 
     fn request() -> SharedLibraryMoveRequest {
         SharedLibraryMoveRequest {
-            origin_destination: CloudKitLibraryDestination::primary_sync(),
+            origin_destination: CloudKitLibraryDestination {
+                owner_record_name: Some("_primary-owner".to_string()),
+                ..CloudKitLibraryDestination::primary_sync()
+            },
             target_destination: CloudKitLibraryDestination {
                 database_scope: CloudKitDatabaseScope::Shared,
                 zone_name: "SharedSync-ABC".to_string(),
@@ -8453,6 +8468,12 @@ mod shared_library_move_tests {
     fn move_payload_matches_the_shared_library_wire_shape() {
         let payload = sharedlibrary_move_payload(&request()).unwrap();
         assert_eq!(payload["originZoneId"]["zoneName"], "PrimarySync");
+        assert_eq!(payload["originZoneId"]["ownerRecordName"], "_primary-owner");
+        assert_eq!(payload["originZoneId"]["zoneType"], "REGULAR_CUSTOM_ZONE");
+        assert_eq!(
+            payload["destinationZoneId"]["zoneType"],
+            "REGULAR_CUSTOM_ZONE"
+        );
         assert_eq!(payload["destinationZoneId"]["zoneName"], "SharedSync-ABC");
         assert_eq!(payload["destinationZoneId"]["ownerRecordName"], "_owner");
         assert_eq!(payload["operations"][0]["originRecordId"], "master-1");
