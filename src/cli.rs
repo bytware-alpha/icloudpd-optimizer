@@ -211,6 +211,24 @@ enum Command {
     SmbCredentialProof(SmbCredentialArgs),
     #[command(name = "__stage-raw-copy", hide = true)]
     StageRawCopy(StageRawCopyArgs),
+    #[command(about = "Print read-only savings, throughput and health statistics as JSON")]
+    Stats(StatsArgs),
+}
+
+#[derive(Debug, Args)]
+struct StatsArgs {
+    /// Manifest path whose state store holds the per-asset proofs.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Monitor JSON log files to aggregate (stderr logs). May repeat.
+    #[arg(long = "log")]
+    logs: Vec<PathBuf>,
+    /// Window for log statistics, such as 24h, 90m or 7d.
+    #[arg(long, default_value = "24h")]
+    since: String,
+    /// Alert as stalled when nothing succeeded for this long while still logging.
+    #[arg(long, default_value = "2h")]
+    stall_after: String,
 }
 
 #[derive(Debug, Args)]
@@ -1628,7 +1646,43 @@ fn run_with_writer<W: Write>(cli: Cli, writer: &mut W) -> Result<(), CliError> {
         Command::SetSmbCredential(args) => run_smb_credential(args, true, writer),
         Command::SmbCredentialProof(args) => run_smb_credential(args, false, writer),
         Command::StageRawCopy(args) => run_stage_raw_copy(args),
+        Command::Stats(args) => run_stats(args, writer),
     }
+}
+
+fn run_stats<W: Write>(args: StatsArgs, writer: &mut W) -> Result<(), CliError> {
+    let window = crate::stats::parse_since(&args.since).ok_or_else(|| {
+        CliError::Output(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --since value {:?}", args.since),
+        ))
+    })?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let manifest = AssetStateStore::open_read_only(&args.manifest)?.load()?;
+    let manifest_stats = crate::stats::manifest_stats(&manifest);
+    let mut text = String::new();
+    for path in &args.logs {
+        text.push_str(&fs::read_to_string(path)?);
+        text.push('\n');
+    }
+    let log_stats = crate::stats::log_stats(text.lines(), now.saturating_sub(window));
+    let stall_after = crate::stats::parse_since(&args.stall_after).unwrap_or(7_200);
+    let alerts = crate::stats::health_alerts(&log_stats, now, stall_after);
+    serde_json::to_writer_pretty(
+        &mut *writer,
+        &serde_json::json!({
+            "generated_at_unix_seconds": now,
+            "window": args.since,
+            "manifest": manifest_stats,
+            "logs": log_stats,
+            "health": {"ok": alerts.is_empty(), "alerts": alerts},
+        }),
+    )?;
+    writeln!(writer)?;
+    Ok(())
 }
 
 fn run_stage_raw_copy(args: StageRawCopyArgs) -> Result<(), CliError> {

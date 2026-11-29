@@ -3203,6 +3203,13 @@ fn run_rolling_asset_lifecycle<T: CloudKitAdjustedSourceTransport>(
         }
         delta.record(step, &outcome);
         let state_after = shared_asset_state_name(execution.manifest, asset_id)?;
+        let (stage_bytes, last_failure) = shared_asset_stage_detail(execution.manifest, asset_id)?;
+        let result = rolling_asset_stage_result(&outcome);
+        let reason_code = if outcome.failed {
+            last_failure.as_deref().map(crate::stats::reason_code)
+        } else {
+            None
+        };
         log_monitor_event(
             "rolling_lifecycle_worker_stage_finished",
             scan_started,
@@ -3212,6 +3219,9 @@ fn run_rolling_asset_lifecycle<T: CloudKitAdjustedSourceTransport>(
                 "stage": step.name(),
                 "attempted": outcome.attempted,
                 "changed": outcome.changed,
+                "result": result,
+                "reason_code": reason_code,
+                "bytes": stage_bytes,
                 "state_after": state_after,
                 "wall_time_millis": started.elapsed().as_millis() as u64,
             }),
@@ -4660,6 +4670,40 @@ fn checkpoint_manifest_state(
     state_store.persist_manifest_records_trusted(manifest)?;
     state_store.export_json()?;
     Ok(())
+}
+
+pub(crate) fn rolling_asset_stage_result(outcome: &RollingAssetStepOutcome) -> &'static str {
+    if outcome.failed {
+        "failed"
+    } else if !outcome.attempted {
+        "skipped"
+    } else if outcome.changed {
+        "ok"
+    } else {
+        "held"
+    }
+}
+
+/// Converted HEIC bytes (when known) and the newest failure message for a
+/// structured per-stage log line. Never includes session or proof secrets.
+fn shared_asset_stage_detail(
+    manifest: &Arc<Mutex<Manifest>>,
+    asset_id: &str,
+) -> Result<(Option<u64>, Option<String>), MonitorError> {
+    let manifest = lock_shared(manifest, "rolling lifecycle manifest")?;
+    let record = manifest.get(asset_id)?;
+    let bytes = record
+        .proofs
+        .get("heic")
+        .and_then(|heic| heic.get("size_bytes"))
+        .and_then(Value::as_u64);
+    Ok((
+        bytes,
+        record
+            .failures
+            .last()
+            .map(|failure| failure.message.clone()),
+    ))
 }
 
 fn shared_asset_state_name(

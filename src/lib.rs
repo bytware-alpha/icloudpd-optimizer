@@ -19,6 +19,7 @@ pub mod service;
 #[cfg(target_os = "macos")]
 pub mod smb_noreplace;
 pub mod state_store;
+pub mod stats;
 mod strict_json;
 pub mod upload;
 pub mod workflow;
