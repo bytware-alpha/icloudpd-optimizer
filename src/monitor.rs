@@ -164,7 +164,10 @@ fn ensure_nas_indexer(config: &MonitorConfig) -> Option<&'static Arc<crate::nas_
         return NAS_INDEX.get();
     }
     let roots = config.nas_index_roots.clone();
-    let priority = vec![config.download_root.clone()];
+    let mut priority = vec![config.download_root.clone()];
+    if let Some(mirror) = config.mirror_root.clone() {
+        priority.push(mirror);
+    }
     let interval = config.nas_index_refresh_interval_seconds.max(1);
     let budget = config.nas_index_hash_bytes_per_pass;
     let spawned = std::thread::Builder::new()
@@ -172,7 +175,7 @@ fn ensure_nas_indexer(config: &MonitorConfig) -> Option<&'static Arc<crate::nas_
         .spawn(move || {
             loop {
                 let started = current_unix_seconds();
-                match index.refresh_walk(&roots) {
+                match index.refresh_walk_prioritized(&roots, &priority) {
                     Ok(report) => log_monitor_event(
                         "nas_index_walk_finished",
                         started,

@@ -121,6 +121,56 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+const WALK_BATCH_BUSY_RETRIES: u32 = 12;
+const WALK_STAT_THREADS: usize = 8;
+
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// `lstat`s every path, several at a time: on SMB each call is a network
+/// round trip, so a sequential walk is latency-bound. Order is preserved.
+fn stat_all(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<fs::Metadata>)> {
+    if paths.len() < 32 {
+        return paths
+            .into_iter()
+            .map(|p| {
+                let meta = fs::symlink_metadata(&p).ok();
+                (p, meta)
+            })
+            .collect();
+    }
+    let chunk = paths.len().div_ceil(WALK_STAT_THREADS);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk)
+            .map(|part| {
+                (
+                    part,
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|p| (p.clone(), fs::symlink_metadata(p).ok()))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|(part, handle)| {
+                // A failed stat thread counts every path it held as an entry
+                // error, which also keeps the walk from dropping any rows.
+                handle
+                    .join()
+                    .unwrap_or_else(|_| part.iter().map(|p| (p.clone(), None)).collect())
+            })
+            .collect()
+    })
+}
+
 impl NasIndex {
     pub fn open(path: &Path) -> Result<Self, NasIndexError> {
         if let Some(parent) = path.parent() {
@@ -129,7 +179,7 @@ impl NasIndex {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=10000;
+             PRAGMA busy_timeout=30000;
              CREATE TABLE IF NOT EXISTS files (
                path TEXT PRIMARY KEY NOT NULL,
                size_bytes INTEGER NOT NULL,
@@ -175,6 +225,18 @@ impl NasIndex {
     /// changed lose their hash and wait for [`NasIndex::hash_pending`]. Rows
     /// for files not seen are dropped only when every root walked cleanly.
     pub fn refresh_walk(&self, roots: &[PathBuf]) -> Result<WalkReport, NasIndexError> {
+        self.refresh_walk_prioritized(roots, &[])
+    }
+
+    /// Like [`NasIndex::refresh_walk`], but directories in `priority` that sit
+    /// under a root are walked (and committed) before the rest of that root,
+    /// so the folders the pipeline deletes from are indexed first. Each
+    /// directory is visited once per walk.
+    pub fn refresh_walk_prioritized(
+        &self,
+        roots: &[PathBuf],
+        priority: &[PathBuf],
+    ) -> Result<WalkReport, NasIndexError> {
         let epoch = self.meta("epoch")?.unwrap_or(0) + 1;
         self.set_meta("last_walk_started", now_unix_seconds())?;
         let mut report = WalkReport::default();
@@ -186,44 +248,19 @@ impl NasIndex {
                     source,
                 });
             }
-            let mut stack = vec![root.clone()];
+            let mut walked_first: Vec<PathBuf> = Vec::new();
             let mut batch: Vec<(String, u64, i64)> = Vec::new();
-            while let Some(dir) = stack.pop() {
-                let entries = match fs::read_dir(&dir) {
-                    Ok(entries) => entries,
-                    Err(_) => {
-                        report.entry_errors += 1;
-                        continue;
-                    }
-                };
-                for entry in entries {
-                    let Ok(entry) = entry else {
-                        report.entry_errors += 1;
-                        continue;
-                    };
-                    let name = entry.file_name();
-                    if skipped_name(&name.to_string_lossy()) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
-                        report.entry_errors += 1;
-                        continue;
-                    };
-                    if meta.is_dir() {
-                        stack.push(path);
-                    } else if meta.is_file() && meta.len() > 0 {
-                        batch.push((
-                            path.to_string_lossy().into_owned(),
-                            meta.len(),
-                            mtime_nanos(&meta),
-                        ));
-                        if batch.len() >= 2000 {
-                            self.apply_walk_batch(&mut batch, epoch, &mut report)?;
-                        }
-                    }
+            for first in priority {
+                if first != root
+                    && first.starts_with(root)
+                    && !walked_first.iter().any(|done| first.starts_with(done))
+                    && first.is_dir()
+                {
+                    self.walk_tree(first, &[], epoch, &mut batch, &mut report)?;
+                    walked_first.push(first.clone());
                 }
             }
+            self.walk_tree(root, &walked_first, epoch, &mut batch, &mut report)?;
             self.apply_walk_batch(&mut batch, epoch, &mut report)?;
         }
         if report.entry_errors == 0 {
@@ -241,20 +278,101 @@ impl NasIndex {
         Ok(report)
     }
 
+    fn walk_tree(
+        &self,
+        top: &Path,
+        skip_dirs: &[PathBuf],
+        epoch: u64,
+        batch: &mut Vec<(String, u64, i64)>,
+        report: &mut WalkReport,
+    ) -> Result<(), NasIndexError> {
+        let mut stack = vec![top.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    report.entry_errors += 1;
+                    continue;
+                }
+            };
+            let mut paths = Vec::new();
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    report.entry_errors += 1;
+                    continue;
+                };
+                if skipped_name(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
+                let path = entry.path();
+                if skip_dirs.iter().any(|skip| skip == &path) {
+                    continue;
+                }
+                paths.push(path);
+            }
+            for (path, meta) in stat_all(paths) {
+                let Some(meta) = meta else {
+                    report.entry_errors += 1;
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() && meta.len() > 0 {
+                    batch.push((
+                        path.to_string_lossy().into_owned(),
+                        meta.len(),
+                        mtime_nanos(&meta),
+                    ));
+                    if batch.len() >= 2000 {
+                        self.apply_walk_batch(batch, epoch, report)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits one walk batch. A lock held by another lane's short write is
+    /// retried with the batch intact instead of failing the whole walk.
     fn apply_walk_batch(
         &self,
         batch: &mut Vec<(String, u64, i64)>,
         epoch: u64,
         report: &mut WalkReport,
     ) -> Result<(), NasIndexError> {
+        let mut attempt = 0;
+        loop {
+            match self.try_apply_walk_batch(batch, epoch) {
+                Ok((newly, changed)) => {
+                    report.files_seen += batch.len() as u64;
+                    report.newly_indexed += newly;
+                    report.changed += changed;
+                    batch.clear();
+                    return Ok(());
+                }
+                Err(error) if attempt < WALK_BATCH_BUSY_RETRIES && is_busy(&error) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn try_apply_walk_batch(
+        &self,
+        batch: &[(String, u64, i64)],
+        epoch: u64,
+    ) -> Result<(u64, u64), rusqlite::Error> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for (path, size, mtime) in batch.drain(..) {
-            report.files_seen += 1;
+        let (mut newly, mut changed) = (0, 0);
+        for (path, size, mtime) in batch {
+            let (size, mtime) = (*size, *mtime);
             let existing: Option<(i64, i64)> = tx
                 .query_row(
                     "SELECT size_bytes, mtime_nanos FROM files WHERE path=?1",
-                    [&path],
+                    [path],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
@@ -266,14 +384,14 @@ impl NasIndex {
                     )?;
                 }
                 Some(_) => {
-                    report.changed += 1;
+                    changed += 1;
                     tx.execute(
                         "UPDATE files SET size_bytes=?2, mtime_nanos=?3, sha256=NULL, hashed_at=NULL, seen_epoch=?4 WHERE path=?1",
                         params![path, size as i64, mtime, epoch as i64],
                     )?;
                 }
                 None => {
-                    report.newly_indexed += 1;
+                    newly += 1;
                     tx.execute(
                         "INSERT INTO files(path,size_bytes,mtime_nanos,sha256,hashed_at,seen_epoch) VALUES(?1,?2,?3,NULL,NULL,?4)",
                         params![path, size as i64, mtime, epoch as i64],
@@ -282,7 +400,7 @@ impl NasIndex {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok((newly, changed))
     }
 
     /// Hashes unhashed files, highest priority first, until `byte_budget` is
@@ -563,6 +681,50 @@ mod tests {
 
     fn sha(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn prioritized_walk_indexes_the_pipeline_folder_once_and_keeps_every_row() {
+        let nas = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let primary = nas.path().join("Photos/iCloud/PrimarySync");
+        for i in 0..70 {
+            write(
+                &primary.join(format!("IMG_{i}.DNG")),
+                format!("raw-{i}").as_bytes(),
+            );
+        }
+        for i in 0..40 {
+            write(
+                &nas.path().join(format!("operator/Other/file-{i}.bin")),
+                format!("other-{i}").as_bytes(),
+            );
+        }
+        let index = NasIndex::open(&db.path().join("i.sqlite3")).unwrap();
+        let roots = [nas.path().to_path_buf()];
+        let first = index
+            .refresh_walk_prioritized(&roots, &[primary.clone(), primary.join("missing")])
+            .unwrap();
+        assert_eq!(
+            (first.files_seen, first.newly_indexed, first.entry_errors),
+            (110, 110, 0)
+        );
+        let again = index
+            .refresh_walk_prioritized(&roots, std::slice::from_ref(&primary))
+            .unwrap();
+        assert_eq!(
+            (again.files_seen, again.newly_indexed, again.removed),
+            (110, 0, 0)
+        );
+        let plain = index.refresh_walk(&roots).unwrap();
+        assert_eq!((plain.files_seen, plain.removed), (110, 0));
+        assert_eq!(index.status().unwrap().files, 110);
+        assert!(
+            index
+                .lookup_path(&primary.join("IMG_69.DNG"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
