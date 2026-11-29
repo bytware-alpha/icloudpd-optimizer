@@ -629,6 +629,12 @@ pub struct MonitorConfig {
     pub upload_session_path: Option<PathBuf>,
     #[serde(default)]
     pub delete_session_path: Option<PathBuf>,
+    /// The account's own PrimarySync delete session. Its dsid and zone owner
+    /// identify the account, so a SharedSync zone owned by this same account
+    /// may be reached through the private database (how the owner reaches its
+    /// shared library). Any other private-scope SharedSync zone stays refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_delete_session_path: Option<PathBuf>,
     /// Library zone this lane reads, uploads to, and deletes from. When set,
     /// the lane binds the one consolidated account session in
     /// `delete_session_path` to this zone instead of trusting the zone baked
@@ -767,6 +773,7 @@ impl MonitorConfig {
             auto_delete: false,
             upload_session_path: None,
             delete_session_path: None,
+            primary_delete_session_path: None,
             library: None,
             delete_approval_path: None,
             network_concurrency: None,
@@ -1226,6 +1233,9 @@ pub fn run_monitor_once(
     MIRROR_WAIT_FOR_ICLOUDPD.store(config.mirror_wait_for_icloudpd_download, Ordering::Relaxed);
     NAS_INDEX_REQUIRED_FOR_DELETE.store(config.nas_index_required_for_delete, Ordering::Relaxed);
     let nas_index_handle = ensure_nas_indexer(config);
+    if let Some(primary) = &config.primary_delete_session_path {
+        crate::upload::register_own_account_from_primary_session(primary)?;
+    }
     check_session_expiry(config, current_unix_seconds());
     let preclassified_state =
         if AssetStateStore::db_path_for_manifest(&config.manifest_path).exists() {

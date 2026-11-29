@@ -31,6 +31,67 @@ const MAX_UPLOAD_ERROR_DETAIL_CHARS: usize = 2048;
 const PRIMARY_SYNC_ZONE: &str = "PrimarySync";
 pub const CLOUDKIT_RECORDS_MODIFY_MAX_OPERATIONS: usize = 200;
 const SHARED_SYNC_ZONE_PREFIX: &str = "SharedSync-";
+
+/// The account's own identity, taken from its PrimarySync delete session: the
+/// dsid and the PrimarySync zone owner record (the account's user record).
+/// A SharedSync zone is reached through the private database only by the
+/// library owner, so private scope on a SharedSync zone is allowed only when
+/// the zone owner is this registered account and the session dsid matches.
+static OWN_ACCOUNT: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// Registers the account identity from a PrimarySync private delete session.
+/// Fails closed if the session is not PrimarySync/private, has no owner, or a
+/// different identity was already registered in this process.
+pub fn register_own_account_from_primary_session(path: &Path) -> Result<(), UploadError> {
+    let session = load_cloudkit_delete_session(path)?;
+    let owner = own_account_from_session(&session)?;
+    register_own_account(owner)
+}
+
+fn own_account_from_session(
+    session: &CloudKitDeleteSession,
+) -> Result<(String, String), UploadError> {
+    if session.database_scope != CloudKitDatabaseScope::Private
+        || session.zone.zone_name != PRIMARY_SYNC_ZONE
+    {
+        return Err(UploadError::InvalidSession(
+            "own-account session must be the private PrimarySync session".to_string(),
+        ));
+    }
+    let owner = session.zone.owner_record_name.clone().ok_or_else(|| {
+        UploadError::InvalidSession("own-account session needs owner_record_name".to_string())
+    })?;
+    Ok((session.dsid.clone(), owner))
+}
+
+fn register_own_account(identity: (String, String)) -> Result<(), UploadError> {
+    match OWN_ACCOUNT.get() {
+        Some(existing) if existing != &identity => Err(UploadError::InvalidSession(
+            "a different own-account identity is already registered".to_string(),
+        )),
+        Some(_) => Ok(()),
+        None => {
+            let _ = OWN_ACCOUNT.set(identity.clone());
+            if OWN_ACCOUNT.get() == Some(&identity) {
+                Ok(())
+            } else {
+                Err(UploadError::InvalidSession(
+                    "a different own-account identity is already registered".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// True only for a private-scope SharedSync zone owned by the registered account.
+fn owned_shared_sync_in_private_scope(destination: &CloudKitLibraryDestination) -> bool {
+    destination.database_scope == CloudKitDatabaseScope::Private
+        && destination.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+        && matches!(
+            (OWN_ACCOUNT.get(), destination.owner_record_name.as_deref()),
+            (Some((_, own)), Some(owner)) if own == owner
+        )
+}
 const DEFAULT_LOCAL_TIME_ZONE_ID: &str = "UTC";
 const DEFAULT_UPLOAD_STATUS_POLLS: usize = 120;
 const DEFAULT_UPLOAD_STATUS_POLL_DELAY: Duration = Duration::from_secs(1);
@@ -5203,7 +5264,10 @@ fn payload_database_scope(
         .and_then(|zone_id| zone_id.get("zoneName"))
         .and_then(Value::as_str)
         .map(|zone_name| {
-            if zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX) {
+            if zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+                && !(zone_name == session.zone.zone_name
+                    && owned_shared_sync_in_private_scope(&session.zone))
+            {
                 CloudKitDatabaseScope::Shared
             } else {
                 CloudKitDatabaseScope::Private
@@ -5778,6 +5842,13 @@ impl RawCloudKitDeleteSession {
             owner_record_name,
         };
         validate_library_destination(&zone)?;
+        if owned_shared_sync_in_private_scope(&zone)
+            && OWN_ACCOUNT.get().map(|(own_dsid, _)| own_dsid.as_str()) != Some(dsid.as_str())
+        {
+            return Err(UploadError::InvalidSession(
+                "SharedSync zones must use the shared CloudKit database scope".to_string(),
+            ));
+        }
         let cookies = self
             .cookies
             .ok_or_else(|| UploadError::InvalidSession("cookies are required".to_string()))?;
@@ -6185,6 +6256,9 @@ pub(crate) fn validate_library_destination(
     if destination.database_scope == CloudKitDatabaseScope::Private
         && destination.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
     {
+        if owned_shared_sync_in_private_scope(destination) {
+            return Ok(());
+        }
         return Err(UploadError::InvalidSession(
             "SharedSync zones must use the shared CloudKit database scope".to_string(),
         ));
@@ -6915,6 +6989,105 @@ mod tests {
             .to_string(),
         )
         .expect("session should load")
+    }
+
+    fn own_account_session_json(dsid: &str, scope: &str, zone: &str, owner: &str) -> String {
+        json!({
+            "dsid": dsid,
+            "ckdatabasews_url": "https://p140-ckdatabasews.icloud.com:443",
+            "database_scope": scope,
+            "zone_name": zone,
+            "owner_record_name": owner,
+            "cloudkit_query_params": [
+                {"name": "clientBuildNumber", "value": "2522Project44"},
+                {"name": "clientMasteringNumber", "value": "2522B2"},
+                {"name": "clientId", "value": "4f0b58d4-ff9d-4dc5-8f0b-9c4efc4fdb27"},
+                {"name": "dsid", "value": dsid},
+                {"name": "remapEnums", "value": "True"},
+                {"name": "getCurrentSyncToken", "value": "True"}
+            ],
+            "cookies": [
+                {"name": "X-APPLE-WEBAUTH-TOKEN", "value": "web-auth-token"}
+            ]
+        })
+        .to_string()
+    }
+
+    /// The only test that registers an own-account identity (it is process-wide).
+    #[test]
+    fn private_scope_shared_sync_is_allowed_only_for_the_registered_owner_account() {
+        let own = "_own-account-test-owner";
+        let zone = "SharedSync-OWNTEST-0000";
+        let shared_private = |owner: Option<&str>| CloudKitLibraryDestination {
+            database_scope: CloudKitDatabaseScope::Private,
+            zone_name: zone.to_string(),
+            owner_record_name: owner.map(str::to_string),
+        };
+        // A non-PrimarySync session cannot register an identity.
+        let not_primary = CloudKitDeleteSession::from_json(&own_account_session_json(
+            "424242",
+            "private",
+            "PrimarySync",
+            own,
+        ))
+        .unwrap();
+        let mut wrong = not_primary.clone();
+        wrong.zone.zone_name = zone.to_string();
+        assert!(own_account_from_session(&wrong).is_err());
+        let identity = own_account_from_session(&not_primary).unwrap();
+        assert_eq!(identity, ("424242".to_string(), own.to_string()));
+        register_own_account(identity.clone()).unwrap();
+        register_own_account(identity).unwrap();
+        assert!(register_own_account(("424242".to_string(), "_someone-else".to_string())).is_err());
+
+        validate_library_destination(&shared_private(Some(own))).unwrap();
+        for owner in [Some("_someone-else"), None] {
+            let error = validate_library_destination(&shared_private(owner)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("SharedSync zones must use the shared")
+            );
+        }
+        // Session binding also requires the same account dsid.
+        let session = CloudKitDeleteSession::from_json(&own_account_session_json(
+            "424242", "private", zone, own,
+        ))
+        .unwrap();
+        assert!(
+            CloudKitDeleteSession::from_json(&own_account_session_json(
+                "999999", "private", zone, own,
+            ))
+            .is_err()
+        );
+        assert!(
+            CloudKitDeleteSession::from_json(&own_account_session_json(
+                "424242",
+                "private",
+                zone,
+                "_someone-else",
+            ))
+            .is_err()
+        );
+        // Requests for the owned zone go to the private database; any other
+        // SharedSync zone named in a payload still routes to shared scope.
+        let payload = json!({"zoneID": {"zoneName": zone, "ownerRecordName": own}});
+        assert_eq!(
+            payload_database_scope(&payload, &session),
+            CloudKitDatabaseScope::Private
+        );
+        let other = json!({"zoneID": {"zoneName": "SharedSync-OTHER"}});
+        assert_eq!(
+            payload_database_scope(&other, &session),
+            CloudKitDatabaseScope::Shared
+        );
+        // Shared scope keeps working unchanged.
+        validate_library_destination(&CloudKitLibraryDestination {
+            database_scope: CloudKitDatabaseScope::Shared,
+            zone_name: zone.to_string(),
+            owner_record_name: Some(own.to_string()),
+        })
+        .unwrap();
     }
 
     #[test]
