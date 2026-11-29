@@ -154,6 +154,12 @@ pub struct LogStats {
     pub max_network_slots: u64,
     pub max_queue_depth: u64,
     pub last_success_unix_seconds: Option<u64>,
+    /// Deletes committed as they happen, so a long delete pass is counted
+    /// before its scan finishes.
+    pub deletes_committed: u64,
+    /// Latest `nas_index_status` fields in the window.
+    pub nas_index: Option<Value>,
+    pub nas_index_walk_failures: u64,
 }
 
 const TRACKED_HTTP: [&str; 7] = ["401", "403", "413", "421", "429", "500", "503"];
@@ -318,6 +324,20 @@ pub fn log_stats<'a>(
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
             }
+            "asset_state_batch_committed"
+                if fields.get("proof_stage").and_then(Value::as_str)
+                    == Some("delete_execution")
+                    && fields.get("state").and_then(Value::as_str) == Some("deleted") =>
+            {
+                stats.deletes_committed += fields
+                    .get("atomic_batch_records")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                stats.last_success_unix_seconds =
+                    Some(stats.last_success_unix_seconds.map_or(at, |v| v.max(at)));
+            }
+            "nas_index_status" => stats.nas_index = Some(fields.clone()),
+            "nas_index_walk_failed" => stats.nas_index_walk_failures += 1,
             "scan_finished" => {
                 stats.assets_deleted += fields
                     .get("originals_deleted")
@@ -335,6 +355,7 @@ pub fn log_stats<'a>(
     }
     stats.assets_uploaded = uploaded.len() as u64;
     stats.assets_read_back = read_back.len() as u64;
+    stats.assets_deleted = stats.assets_deleted.max(stats.deletes_committed);
     for (stage, mut values) in durations {
         values.sort_unstable();
         let total: u64 = values.iter().sum();
@@ -440,6 +461,37 @@ pub fn health_alerts(
                 failed += value;
             }
         }
+    }
+    if let Some(index) = &logs.nas_index {
+        if index.get("stale").and_then(Value::as_bool) == Some(true) {
+            let age = index
+                .get("walk_age_seconds")
+                .and_then(Value::as_u64)
+                .map_or("never".to_string(), |age| format!("{age}s ago"));
+            alerts.push(HealthAlert {
+                code: "nas_index_stale",
+                detail: format!("NAS content index last completed a walk {age}"),
+            });
+        }
+        let conflicts = index
+            .get("records_conflict")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if conflicts > 0 {
+            alerts.push(HealthAlert {
+                code: "nas_index_conflict",
+                detail: format!("{conflicts} NAS RAWs differ from their proven hash; deletes for them are blocked"),
+            });
+        }
+    }
+    if logs.nas_index_walk_failures > 0 {
+        alerts.push(HealthAlert {
+            code: "nas_index_walk_failed",
+            detail: format!(
+                "{} NAS index walks failed in the window",
+                logs.nas_index_walk_failures
+            ),
+        });
     }
     if total >= 10 && failed * 5 > total {
         alerts.push(HealthAlert {
@@ -635,5 +687,42 @@ mod tests {
         assert_eq!(parse_since("7d"), Some(604_800));
         assert_eq!(parse_since("30"), Some(30));
         assert_eq!(parse_since("1w"), None);
+    }
+
+    #[test]
+    fn live_delete_commits_count_before_the_scan_finishes() {
+        let lines = [
+            json!({"event":"asset_state_batch_committed","at_unix_seconds":10,"fields":{"proof_stage":"delete_execution","state":"deleted","atomic_batch_records":1}}).to_string(),
+            json!({"event":"asset_state_batch_committed","at_unix_seconds":11,"fields":{"proof_stage":"delete_execution","state":"deleted","atomic_batch_records":1}}).to_string(),
+            json!({"event":"asset_state_batch_committed","at_unix_seconds":12,"fields":{"proof_stage":"delete_approval","atomic_batch_records":1}}).to_string(),
+        ];
+        let stats = log_stats(lines.iter().map(String::as_str), 0);
+        assert_eq!(stats.deletes_committed, 2);
+        assert_eq!(stats.assets_deleted, 2);
+        assert_eq!(stats.last_success_unix_seconds, Some(11));
+    }
+
+    #[test]
+    fn health_alerts_flag_a_stale_or_conflicting_nas_index() {
+        let fresh = [json!({"event":"nas_index_status","at_unix_seconds":10,"fields":{"stale":false,"walk_age_seconds":60,"records_conflict":0}}).to_string()];
+        let stats = log_stats(fresh.iter().map(String::as_str), 0);
+        assert!(
+            health_alerts(&stats, 20, 7200)
+                .iter()
+                .all(|a| !a.code.starts_with("nas_index"))
+        );
+
+        let stale = [
+            json!({"event":"nas_index_status","at_unix_seconds":10,"fields":{"stale":true,"walk_age_seconds":40000,"records_conflict":2}}).to_string(),
+            json!({"event":"nas_index_walk_failed","at_unix_seconds":11,"fields":{"error":"root unreadable"}}).to_string(),
+        ];
+        let stats = log_stats(stale.iter().map(String::as_str), 0);
+        let codes: Vec<_> = health_alerts(&stats, 20, 7200)
+            .iter()
+            .map(|a| a.code)
+            .collect();
+        assert!(codes.contains(&"nas_index_stale"));
+        assert!(codes.contains(&"nas_index_conflict"));
+        assert!(codes.contains(&"nas_index_walk_failed"));
     }
 }

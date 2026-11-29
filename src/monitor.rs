@@ -114,6 +114,257 @@ static NETWORK_THROTTLES: AtomicU64 = AtomicU64::new(0);
 /// so slot admission can tell a waiting asset from runnable work.
 static MIRROR_WAIT_FOR_ICLOUDPD: AtomicBool = AtomicBool::new(false);
 
+fn default_nas_index_refresh_interval_seconds() -> u64 {
+    900
+}
+
+fn default_nas_index_hash_bytes_per_pass() -> u64 {
+    50_000_000_000
+}
+
+fn default_nas_index_stale_after_seconds() -> u64 {
+    6 * 60 * 60
+}
+
+/// The process-wide NAS index, opened once by the first scan that sets
+/// `nas_index_path`; the background indexer thread shares it.
+static NAS_INDEX: std::sync::OnceLock<Arc<crate::nas_index::NasIndex>> = std::sync::OnceLock::new();
+/// Mirrors `MonitorConfig::nas_index_required_for_delete` for the scan.
+static NAS_INDEX_REQUIRED_FOR_DELETE: AtomicBool = AtomicBool::new(false);
+/// Sizes of files the scan cares about; the indexer hashes these first.
+static NAS_INDEX_CANDIDATE_SIZES: std::sync::Mutex<BTreeSet<u64>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+fn nas_index() -> Option<&'static Arc<crate::nas_index::NasIndex>> {
+    NAS_INDEX.get()
+}
+
+/// Opens the index and starts the read-only background indexer once.
+fn ensure_nas_indexer(config: &MonitorConfig) -> Option<&'static Arc<crate::nas_index::NasIndex>> {
+    let path = config.nas_index_path.as_ref()?;
+    if let Some(index) = NAS_INDEX.get() {
+        return Some(index);
+    }
+    let index = match crate::nas_index::NasIndex::open(path) {
+        Ok(index) => Arc::new(index),
+        Err(error) => {
+            log_monitor_event(
+                "nas_index_open_failed",
+                current_unix_seconds(),
+                json!({"error": error.to_string()}),
+            );
+            return None;
+        }
+    };
+    if NAS_INDEX.set(index).is_err() {
+        return NAS_INDEX.get();
+    }
+    let index = NAS_INDEX.get()?.clone();
+    let roots = config.nas_index_roots.clone();
+    let priority = vec![config.download_root.clone()];
+    let interval = config.nas_index_refresh_interval_seconds.max(1);
+    let budget = config.nas_index_hash_bytes_per_pass;
+    let spawned = std::thread::Builder::new()
+        .name("nas-indexer".to_string())
+        .spawn(move || {
+            loop {
+                let started = current_unix_seconds();
+                match index.refresh_walk(&roots) {
+                    Ok(report) => log_monitor_event(
+                        "nas_index_walk_finished",
+                        started,
+                        json!({
+                            "files_seen": report.files_seen,
+                            "newly_indexed": report.newly_indexed,
+                            "changed": report.changed,
+                            "removed": report.removed,
+                            "entry_errors": report.entry_errors,
+                            "wall_time_seconds": current_unix_seconds().saturating_sub(started),
+                        }),
+                    ),
+                    Err(error) => log_monitor_event(
+                        "nas_index_walk_failed",
+                        started,
+                        json!({"error": error.to_string()}),
+                    ),
+                }
+                let sizes = NAS_INDEX_CANDIDATE_SIZES
+                    .lock()
+                    .map(|sizes| sizes.clone())
+                    .unwrap_or_default();
+                let hash_started = current_unix_seconds();
+                match index.hash_pending(&priority, &sizes, budget) {
+                    Ok(report) => log_monitor_event(
+                        "nas_index_hash_pass_finished",
+                        hash_started,
+                        json!({
+                            "files_hashed": report.files_hashed,
+                            "bytes_hashed": report.bytes_hashed,
+                            "changed_while_hashing": report.changed_while_hashing,
+                            "read_errors": report.read_errors,
+                            "wall_time_seconds": current_unix_seconds().saturating_sub(hash_started),
+                        }),
+                    ),
+                    Err(error) => log_monitor_event(
+                        "nas_index_hash_pass_failed",
+                        hash_started,
+                        json!({"error": error.to_string()}),
+                    ),
+                }
+                let elapsed = current_unix_seconds().saturating_sub(started);
+                if elapsed < interval {
+                    std::thread::sleep(std::time::Duration::from_secs(interval - elapsed));
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log_monitor_event(
+            "nas_index_open_failed",
+            current_unix_seconds(),
+            json!({"error": format!("indexer thread: {error}")}),
+        );
+    }
+    NAS_INDEX.get()
+}
+
+/// The proven NAS RAW of a record: (path, size, sha256, mtime seconds).
+fn record_nas_identity(record: &AssetRecord) -> Option<(PathBuf, u64, String, Option<u64>)> {
+    let nas = record.proofs.get("nas")?;
+    let path = nas.get("canonical_path").and_then(Value::as_str)?;
+    let size = nas.get("size_bytes").and_then(Value::as_u64)?;
+    let sha = nas.get("sha256").and_then(Value::as_str)?;
+    let mtime = nas.get("modified_unix_seconds").and_then(Value::as_u64);
+    Some((PathBuf::from(path), size, sha.to_string(), mtime))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct NasIndexCycleCounts {
+    pub exact: u64,
+    pub pending: u64,
+    pub unindexed: u64,
+    pub conflict: u64,
+    pub with_other_exact_copies: u64,
+    pub seeded_from_proofs: u64,
+}
+
+/// Seeds proven hashes, refreshes candidate sizes and classifies every
+/// record's NAS RAW against the index.
+pub(crate) fn nas_index_cycle_counts(
+    index: &crate::nas_index::NasIndex,
+    manifest: &Manifest,
+) -> NasIndexCycleCounts {
+    use crate::nas_index::PathVerdict;
+    let mut counts = NasIndexCycleCounts::default();
+    let mut sizes = BTreeSet::new();
+    for record in manifest.records().values() {
+        if let Some(size) = record
+            .proofs
+            .get("heic")
+            .and_then(|heic| heic.get("size_bytes"))
+            .and_then(Value::as_u64)
+        {
+            sizes.insert(size);
+        }
+        let Some((path, size, sha, mtime)) = record_nas_identity(record) else {
+            continue;
+        };
+        sizes.insert(size);
+        if let Some(mtime) = mtime
+            && index
+                .seed_hash_if_unchanged(&path, size, mtime, &sha)
+                .unwrap_or(false)
+        {
+            counts.seeded_from_proofs += 1;
+        }
+        match index.verdict(&path, size, &sha) {
+            Ok(PathVerdict::Exact) => {
+                counts.exact += 1;
+                if index
+                    .find_by_content(size, &sha)
+                    .map(|copies| copies.len() > 1)
+                    .unwrap_or(false)
+                {
+                    counts.with_other_exact_copies += 1;
+                }
+            }
+            Ok(PathVerdict::Pending) => counts.pending += 1,
+            Ok(PathVerdict::Unindexed) | Err(_) => counts.unindexed += 1,
+            Ok(PathVerdict::Conflict) => counts.conflict += 1,
+        }
+    }
+    if let Ok(mut candidate_sizes) = NAS_INDEX_CANDIDATE_SIZES.lock() {
+        *candidate_sizes = sizes;
+    }
+    counts
+}
+
+/// Why the index does not vouch for this record's NAS RAW, or `None`.
+pub(crate) fn nas_index_delete_block_reason(
+    index: Option<&crate::nas_index::NasIndex>,
+    record: &AssetRecord,
+) -> Option<&'static str> {
+    use crate::nas_index::PathVerdict;
+    let Some(index) = index else {
+        return Some("nas_index_unavailable");
+    };
+    let Some((path, size, sha, _)) = record_nas_identity(record) else {
+        return Some("nas_proof_missing");
+    };
+    match index.verdict(&path, size, &sha) {
+        Ok(PathVerdict::Exact) => None,
+        Ok(PathVerdict::Pending) => Some("nas_index_pending_hash"),
+        Ok(PathVerdict::Unindexed) => Some("nas_index_unindexed"),
+        Ok(PathVerdict::Conflict) => Some("nas_index_conflict"),
+        Err(_) => Some("nas_index_unavailable"),
+    }
+}
+
+/// An exact, re-verified copy of the uploaded HEIC anywhere on the NAS.
+fn indexed_exact_heic_copy(record: &AssetRecord, uploaded_heic_sha256: &str) -> Option<PathBuf> {
+    indexed_exact_heic_copy_in(nas_index()?, record, uploaded_heic_sha256)
+}
+
+fn indexed_exact_heic_copy_in(
+    index: &crate::nas_index::NasIndex,
+    record: &AssetRecord,
+    uploaded_heic_sha256: &str,
+) -> Option<PathBuf> {
+    let size = record
+        .proofs
+        .get("heic")
+        .and_then(|heic| heic.get("size_bytes"))
+        .and_then(Value::as_u64)?;
+    index
+        .find_by_content(size, uploaded_heic_sha256)
+        .ok()?
+        .into_iter()
+        .find(crate::nas_index::reverify_exact_copy)
+        .map(|file| file.path)
+}
+
+fn indexed_heic_copy_present(record: &AssetRecord) -> bool {
+    let Some(index) = nas_index() else {
+        return false;
+    };
+    let size = record
+        .proofs
+        .get("heic")
+        .and_then(|heic| heic.get("size_bytes"))
+        .and_then(Value::as_u64);
+    let sha = record
+        .proofs
+        .get("upload")
+        .and_then(|upload| upload.get("uploaded_heic_sha256"))
+        .and_then(Value::as_str);
+    match (size, sha) {
+        (Some(size), Some(sha)) => index
+            .find_by_content(size, sha)
+            .map(|copies| !copies.is_empty())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// The HEIC iCloudPD downloads for an uploaded replacement, beside its RAW.
 pub(crate) fn icloudpd_sibling_heic(record: &AssetRecord) -> Option<PathBuf> {
     let candidate = record
@@ -126,7 +377,9 @@ pub(crate) fn icloudpd_sibling_heic(record: &AssetRecord) -> Option<PathBuf> {
 /// A repairable mirror is runnable unless wait mode is on and iCloudPD has
 /// not downloaded the sibling HEIC yet.
 fn mirror_repair_runnable(record: &AssetRecord, wait_for_icloudpd: bool) -> bool {
-    !wait_for_icloudpd || icloudpd_sibling_heic(record).is_some()
+    !wait_for_icloudpd
+        || icloudpd_sibling_heic(record).is_some()
+        || indexed_heic_copy_present(record)
 }
 
 /// Free bytes on the filesystem holding `path`, or `None` if unreadable.
@@ -412,6 +665,28 @@ pub struct MonitorConfig {
     /// Skip new conversions while `heic_output_dir` has less free space.
     #[serde(default)]
     pub min_free_bytes_for_conversion: u64,
+    /// Mac-local SQLite file holding the persistent NAS content index
+    /// (path, size, mtime, sha256). Unset disables the index.
+    #[serde(default)]
+    pub nas_index_path: Option<PathBuf>,
+    /// Every NAS folder to index read-only, including sources other than
+    /// iCloudPD (camera imports, old backups).
+    #[serde(default)]
+    pub nas_index_roots: Vec<PathBuf>,
+    /// Seconds between stat-only walks of `nas_index_roots`.
+    #[serde(default = "default_nas_index_refresh_interval_seconds")]
+    pub nas_index_refresh_interval_seconds: u64,
+    /// Bytes hashed per indexer pass before the next walk.
+    #[serde(default = "default_nas_index_hash_bytes_per_pass")]
+    pub nas_index_hash_bytes_per_pass: u64,
+    /// The index is stale when no walk has completed for this long.
+    #[serde(default = "default_nas_index_stale_after_seconds")]
+    pub nas_index_stale_after_seconds: u64,
+    /// When true, no iCloud original is deleted unless the index holds that
+    /// asset's NAS RAW at the proven path with the proven size and hash. The
+    /// live re-hash right before the delete still runs afterwards.
+    #[serde(default)]
+    pub nas_index_required_for_delete: bool,
     #[serde(default = "default_max_lifecycle_per_scan")]
     pub max_lifecycle_per_scan: usize,
     #[serde(default = "default_max_original_resolver_retries_per_scan")]
@@ -509,6 +784,12 @@ impl MonitorConfig {
             mirror_wait_for_icloudpd_download: false,
             prune_local_heic_after_readback: false,
             min_free_bytes_for_conversion: 0,
+            nas_index_path: None,
+            nas_index_roots: Vec::new(),
+            nas_index_refresh_interval_seconds: default_nas_index_refresh_interval_seconds(),
+            nas_index_hash_bytes_per_pass: default_nas_index_hash_bytes_per_pass(),
+            nas_index_stale_after_seconds: default_nas_index_stale_after_seconds(),
+            nas_index_required_for_delete: false,
             smb_url_authority_file: None,
             smb_url_authority_sha256: None,
             smb_expected_mount_root: None,
@@ -536,6 +817,20 @@ impl MonitorConfig {
     }
 
     pub fn validate(&self) -> Result<(), MonitorError> {
+        if self.nas_index_required_for_delete
+            && (self.nas_index_path.is_none() || self.nas_index_roots.is_empty())
+        {
+            return Err(MonitorError::InvalidConfig {
+                message:
+                    "nas_index_required_for_delete requires nas_index_path and nas_index_roots"
+                        .to_string(),
+            });
+        }
+        if self.nas_index_path.is_some() && self.nas_index_refresh_interval_seconds == 0 {
+            return Err(MonitorError::InvalidConfig {
+                message: "nas_index_refresh_interval_seconds must be positive".to_string(),
+            });
+        }
         if self.prune_local_heic_after_readback && !self.mirror_wait_for_icloudpd_download {
             return Err(MonitorError::InvalidConfig {
                 message:
@@ -916,6 +1211,8 @@ pub fn run_monitor_once(
     clear_pending_monitor_failure_correlation();
     config.validate()?;
     MIRROR_WAIT_FOR_ICLOUDPD.store(config.mirror_wait_for_icloudpd_download, Ordering::Relaxed);
+    NAS_INDEX_REQUIRED_FOR_DELETE.store(config.nas_index_required_for_delete, Ordering::Relaxed);
+    let nas_index_handle = ensure_nas_indexer(config);
     check_session_expiry(config, current_unix_seconds());
     let preclassified_state =
         if AssetStateStore::db_path_for_manifest(&config.manifest_path).exists() {
@@ -961,6 +1258,9 @@ pub fn run_monitor_once(
         started_unix_seconds: started,
         ..MonitorScanSummary::default()
     };
+    if let Some(index) = nas_index_handle {
+        log_nas_index_status(config, index, &manifest, started);
+    }
     let retry_admissions = admit_scan_retry_policies(
         &mut manifest,
         ScanRetryPolicyConfig {
@@ -4591,9 +4891,17 @@ fn icloudpd_local_mirror_download_path(
     let candidate = raw_parent.join(format!("{asset_id}.HEIC"));
     match fs::symlink_metadata(&candidate) {
         Ok(_) => Ok(candidate),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(
-            icloudpd_local_mirror_destination(mirror_root, asset_id, uploaded_heic_sha256)?,
-        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Reuse an exact copy already anywhere on the NAS before writing one.
+            if let Some(existing) = indexed_exact_heic_copy(record, uploaded_heic_sha256) {
+                return Ok(existing);
+            }
+            Ok(icloudpd_local_mirror_destination(
+                mirror_root,
+                asset_id,
+                uploaded_heic_sha256,
+            )?)
+        }
         Err(source) => Err(MonitorError::ReadMetadata {
             path: candidate,
             source,
@@ -7856,6 +8164,20 @@ fn prepare_delete_item_with_policy(
         mark_delete_eligible(manifest, asset_id)?;
         changed = true;
     }
+    if manifest.get(asset_id)?.state == State::DeleteEligible
+        && NAS_INDEX_REQUIRED_FOR_DELETE.load(Ordering::Relaxed)
+        && let Some(reason) = nas_index_delete_block_reason(
+            nas_index().map(|index| index.as_ref()),
+            manifest.get(asset_id)?,
+        )
+    {
+        log_monitor_event(
+            "delete_blocked_nas_index",
+            current_unix_seconds(),
+            json!({"asset_id": asset_id, "reason_code": reason}),
+        );
+        return Ok((None, changed));
+    }
     if manifest.get(asset_id)?.state == State::DeleteEligible {
         let file_approved =
             original_record_name(manifest, asset_id).is_some_and(|name| approved.contains(&name));
@@ -8221,6 +8543,60 @@ fn approved_delete_record_names(config: &MonitorConfig, now: u64) -> BTreeSet<St
             BTreeSet::new()
         }
     }
+}
+
+fn log_nas_index_status(
+    config: &MonitorConfig,
+    index: &crate::nas_index::NasIndex,
+    manifest: &Manifest,
+    started: u64,
+) {
+    let counts = nas_index_cycle_counts(index, manifest);
+    let status = match index.status() {
+        Ok(status) => status,
+        Err(error) => {
+            log_monitor_event(
+                "nas_index_status_failed",
+                started,
+                json!({"error": error.to_string()}),
+            );
+            return;
+        }
+    };
+    let walk_age = status
+        .last_walk_completed_unix_seconds
+        .map(|completed| started.saturating_sub(completed));
+    let first_walk_running = status.last_walk_completed_unix_seconds.is_none()
+        && status.last_walk_started_unix_seconds.is_some_and(|walk| {
+            started.saturating_sub(walk) <= config.nas_index_stale_after_seconds
+        });
+    let stale = !first_walk_running
+        && walk_age.is_none_or(|age| age > config.nas_index_stale_after_seconds);
+    log_monitor_event(
+        "nas_index_status",
+        started,
+        json!({
+            "index_files": status.files,
+            "hashed_files": status.hashed_files,
+            "pending_hash_files": status.pending_hash_files,
+            "pending_hash_bytes": status.pending_hash_bytes,
+            "indexed_bytes": status.indexed_bytes,
+            "last_walk_newly_indexed": status.last_walk_newly_indexed,
+            "last_walk_changed": status.last_walk_changed,
+            "last_walk_removed": status.last_walk_removed,
+            "last_walk_entry_errors": status.last_walk_entry_errors,
+            "last_walk_completed_unix_seconds": status.last_walk_completed_unix_seconds,
+            "walk_age_seconds": walk_age,
+            "stale_after_seconds": config.nas_index_stale_after_seconds,
+            "stale": stale,
+            "records_exact": counts.exact,
+            "records_pending_hash": counts.pending,
+            "records_unindexed": counts.unindexed,
+            "records_conflict": counts.conflict,
+            "records_with_other_exact_copies": counts.with_other_exact_copies,
+            "seeded_from_proofs": counts.seeded_from_proofs,
+        }),
+    );
 }
 
 fn log_monitor_event(event: &str, scan_started_unix_seconds: u64, fields: serde_json::Value) {
@@ -21275,6 +21651,187 @@ printf '%s\n' "$workspace" >> '{}'
         assert!(
             !config.mirror_root.as_ref().unwrap().exists(),
             "no second HEIC copy is written to the NAS"
+        );
+    }
+
+    fn set_nas_proof(record: &mut AssetRecord, path: &Path, sha: &str, mtime: Option<u64>) {
+        let meta = fs::metadata(path).unwrap();
+        let mtime = mtime.unwrap_or_else(|| {
+            meta.modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        });
+        record.proofs.insert(
+            "nas".to_string(),
+            json!({
+                "canonical_path": path.to_string_lossy(),
+                "size_bytes": meta.len(),
+                "sha256": sha,
+                "modified_unix_seconds": mtime,
+            }),
+        );
+    }
+
+    #[test]
+    fn nas_index_delete_gate_requires_an_exact_indexed_copy_of_that_asset() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let nas = tempdir.path().join("nas");
+        let raw = nas.join("PrimarySync/IMG_1.DNG");
+        fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        fs::write(&raw, b"raw-bytes-1").unwrap();
+        let sha = format!("{:x}", Sha256::digest(b"raw-bytes-1"));
+        let mut record = upload_verified_delete_ready_record("asset-a", &nas);
+        set_nas_proof(&mut record, &raw, &sha, Some(1));
+        let index = crate::nas_index::NasIndex::open(&tempdir.path().join("idx.sqlite3")).unwrap();
+
+        assert_eq!(
+            nas_index_delete_block_reason(None, &record),
+            Some("nas_index_unavailable")
+        );
+        assert_eq!(
+            nas_index_delete_block_reason(Some(&index), &record),
+            Some("nas_index_unindexed")
+        );
+        index.refresh_walk(std::slice::from_ref(&nas)).unwrap();
+        assert_eq!(
+            nas_index_delete_block_reason(Some(&index), &record),
+            Some("nas_index_pending_hash")
+        );
+        index.hash_pending(&[], &BTreeSet::new(), u64::MAX).unwrap();
+        assert_eq!(nas_index_delete_block_reason(Some(&index), &record), None);
+
+        fs::write(&raw, b"raw-bytes-22").unwrap();
+        assert_eq!(
+            nas_index_delete_block_reason(Some(&index), &record),
+            Some("nas_index_conflict"),
+            "a NAS RAW that changed after indexing blocks its delete"
+        );
+        assert_eq!(
+            fs::read(&raw).unwrap(),
+            b"raw-bytes-22",
+            "the NAS file is never touched"
+        );
+    }
+
+    #[test]
+    fn nas_index_cycle_counts_classify_each_record_and_find_copies_from_other_sources() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let nas = tempdir.path().join("nas");
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = nas.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let a = write("iCloud/PrimarySync/A.DNG", b"aaaa");
+        write("Pictures/RAW/2023 Trip/A.DNG", b"aaaa");
+        let d = write("iCloud/PrimarySync/D.DNG", b"dddd");
+        let outside = tempdir.path().join("elsewhere/C.DNG");
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::write(&outside, b"cccc").unwrap();
+        let index = crate::nas_index::NasIndex::open(&tempdir.path().join("idx.sqlite3")).unwrap();
+        index.refresh_walk(std::slice::from_ref(&nas)).unwrap();
+        index.hash_pending(&[], &BTreeSet::new(), u64::MAX).unwrap();
+        let b = write("iCloud/PrimarySync/B.DNG", b"bbbb");
+        index.refresh_walk(std::slice::from_ref(&nas)).unwrap();
+
+        let mut manifest = Manifest::new();
+        for (id, path, hash, mtime) in [
+            ("asset-a", &a, sha(b"aaaa"), None),
+            ("asset-b", &b, sha(b"bbbb"), Some(1)),
+            ("asset-c", &outside, sha(b"cccc"), None),
+            ("asset-d", &d, "0".repeat(64), None),
+        ] {
+            let mut record = upload_verified_delete_ready_record(id, &nas);
+            set_nas_proof(&mut record, path, &hash, mtime);
+            manifest.upsert_trusted(record);
+        }
+        let counts = nas_index_cycle_counts(&index, &manifest);
+        assert_eq!(counts.exact, 1);
+        assert_eq!(
+            counts.with_other_exact_copies, 1,
+            "the camera-import copy is found"
+        );
+        assert_eq!(counts.pending, 1);
+        assert_eq!(counts.unindexed, 1);
+        assert_eq!(counts.conflict, 1);
+        assert_eq!(counts.seeded_from_proofs, 0);
+    }
+
+    #[test]
+    fn nas_index_seeds_proven_hashes_only_when_size_and_mtime_still_match() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let nas = tempdir.path().join("nas");
+        let raw = nas.join("PrimarySync/IMG_1.DNG");
+        fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        fs::write(&raw, b"raw-seed").unwrap();
+        let index = crate::nas_index::NasIndex::open(&tempdir.path().join("idx.sqlite3")).unwrap();
+        index.refresh_walk(std::slice::from_ref(&nas)).unwrap();
+        let mut record = upload_verified_delete_ready_record("asset-a", &nas);
+        set_nas_proof(
+            &mut record,
+            &raw,
+            &format!("{:x}", Sha256::digest(b"raw-seed")),
+            None,
+        );
+        let mut manifest = Manifest::new();
+        manifest.upsert_trusted(record);
+        let counts = nas_index_cycle_counts(&index, &manifest);
+        assert_eq!((counts.seeded_from_proofs, counts.exact), (1, 1));
+    }
+
+    #[test]
+    fn mirror_reuses_an_exact_heic_copy_found_anywhere_on_the_nas() {
+        let bytes = b"heic-bytes".to_vec();
+        let (tempdir, mut config, manifest, hash) = wait_mode_fixture(&bytes);
+        let record = manifest.get("asset-a").unwrap().clone();
+        let other_source = tempdir.path().join("Pictures/Exports/IMG_1.HEIC");
+        let same_size_other = tempdir.path().join("Pictures/Exports/IMG_2.HEIC");
+        fs::create_dir_all(other_source.parent().unwrap()).unwrap();
+        fs::write(&other_source, &bytes).unwrap();
+        fs::write(&same_size_other, b"heic-other").unwrap();
+        let index = crate::nas_index::NasIndex::open(&tempdir.path().join("idx.sqlite3")).unwrap();
+        index
+            .refresh_walk(&[tempdir.path().join("Pictures")])
+            .unwrap();
+        index.hash_pending(&[], &BTreeSet::new(), u64::MAX).unwrap();
+        assert_eq!(
+            indexed_exact_heic_copy_in(&index, &record, &hash),
+            Some(other_source.clone())
+        );
+        assert_eq!(
+            indexed_exact_heic_copy_in(&index, &record, &"0".repeat(64)),
+            None
+        );
+
+        config.mirror_wait_for_icloudpd_download = false;
+        let mut request = rolling_asset_local_mirror_request(&config, &manifest, "asset-a")
+            .unwrap()
+            .unwrap();
+        request.icloudpd_download_path = other_source.clone();
+        let proof = crate::local_mirror::ensure_icloudpd_local_mirror(request).unwrap();
+        assert_eq!(proof.icloudpd_download_path, other_source);
+        assert!(
+            !config.mirror_root.as_ref().unwrap().exists(),
+            "no second copy is written"
+        );
+        assert_eq!(fs::read(&same_size_other).unwrap(), b"heic-other");
+    }
+
+    #[test]
+    fn nas_index_config_requires_path_and_roots_for_the_delete_gate() {
+        let mut config = MonitorConfig::new("/tmp/raw", "/tmp/m.json", "/tmp/heic");
+        config.nas_index_required_for_delete = true;
+        assert!(config.validate().is_err());
+        config.nas_index_path = Some(PathBuf::from("/tmp/idx.sqlite3"));
+        assert!(config.validate().is_err());
+        config.nas_index_roots = vec![PathBuf::from("/tmp")];
+        assert!(
+            config.validate().is_ok()
+                || !matches!(config.validate(), Err(MonitorError::InvalidConfig { ref message }) if message.contains("nas_index"))
         );
     }
 
