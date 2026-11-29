@@ -17985,6 +17985,90 @@ printf '%s\n' "$workspace" >> '{}'
     }
 
     #[test]
+    fn delete_gate_operation_hold_excludes_asset_from_delete_selection() {
+        let tempdir = tempfile::tempdir().expect("tempdir should be created");
+        let mut config = MonitorConfig::new(
+            tempdir.path(),
+            tempdir.path().join("manifest.json"),
+            tempdir.path().join("heic"),
+        );
+        config.full_lifecycle = true;
+        config.rolling_lifecycle = true;
+        config.auto_delete = true;
+        let mut manifest = Manifest::new();
+        manifest.upsert_trusted(upload_verified_delete_ready_record(
+            "clear",
+            &config.download_root,
+        ));
+        let mut held = upload_verified_delete_ready_record("held", &config.download_root);
+        held.proofs.insert(
+            crate::operation_hold::OPERATION_HOLD_PROOF_NAME.to_string(),
+            json!({"reason": "test"}),
+        );
+        manifest.upsert_trusted(held);
+
+        let selected = delete_lifecycle_asset_ids(
+            &manifest,
+            &config,
+            &["clear".to_string(), "held".to_string()],
+        );
+        assert_eq!(selected, vec!["clear".to_string()]);
+    }
+
+    #[test]
+    fn delete_gate_auto_delete_without_approval_file_deletes_nothing() {
+        let tempdir = tempfile::tempdir().expect("tempdir should be created");
+        let mut config = MonitorConfig::new(
+            tempdir.path().join("download"),
+            tempdir.path().join("manifest.json"),
+            tempdir.path().join("heic"),
+        );
+        fs::create_dir_all(&config.download_root).expect("download root should be created");
+        config.full_lifecycle = true;
+        config.rolling_lifecycle = true;
+        config.auto_delete = true;
+        config.delete_approval_path = None;
+        assert!(approved_delete_record_names(&config, 1_000).is_empty());
+        let approval = tempdir.path().join("approval.json");
+        fs::write(
+            &approval,
+            json!({"expires_at_unix_seconds": 2_000, "record_names": ["orig-a"]}).to_string(),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&approval, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        config.delete_approval_path = Some(approval.clone());
+        assert!(
+            approved_delete_record_names(&config, 1_000).is_empty(),
+            "a group/world-readable approval file approves nothing"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&approval, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            approved_delete_record_names(&config, 1_000),
+            BTreeSet::from(["orig-a".to_string()])
+        );
+        assert!(
+            approved_delete_record_names(&config, 2_000).is_empty(),
+            "an expired approval approves nothing"
+        );
+        fs::write(
+            &approval,
+            json!({"expires_at_unix_seconds": 1_000 + SEVEN_DAYS_SECONDS + 1, "record_names": ["orig-a"]})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            approved_delete_record_names(&config, 1_000).is_empty(),
+            "expiry farther than seven days approves nothing"
+        );
+    }
+
+    #[test]
     fn rolling_delete_admissions_never_refill_beyond_per_scan_cap() {
         let tempdir = tempfile::tempdir().expect("tempdir should be created");
         let mut config = MonitorConfig::new(
