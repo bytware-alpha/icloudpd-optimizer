@@ -318,6 +318,12 @@ pub struct MonitorConfig {
     pub mirror_root: Option<PathBuf>,
     #[serde(default = "default_delete_operator")]
     pub delete_operator: String,
+    /// With `auto_delete`, approve a delete without an approval-file entry
+    /// only when the record passes every gate in
+    /// [`auto_approval_block_reason`]. Approval, prevalidation and the live
+    /// NAS RAW re-hash still run afterwards; any failure deletes nothing.
+    #[serde(default)]
+    pub auto_approve_fully_gated: bool,
     #[serde(default = "default_max_lifecycle_per_scan")]
     pub max_lifecycle_per_scan: usize,
     #[serde(default = "default_max_original_resolver_retries_per_scan")]
@@ -411,6 +417,7 @@ impl MonitorConfig {
                 default_rolling_original_resolve_active_window_multiplier(),
             rolling_original_resolve_batch_multiplier:
                 default_rolling_original_resolve_batch_multiplier(),
+            auto_approve_fully_gated: false,
             smb_url_authority_file: None,
             smb_url_authority_sha256: None,
             smb_expected_mount_root: None,
@@ -2064,6 +2071,11 @@ fn run_rolling_lifecycle_delete_batch(
         return Ok(());
     }
     if rolling_network_paused() {
+        log_monitor_event(
+            "delete_paused",
+            summary.started_unix_seconds,
+            json!({"reason_code": "network_paused"}),
+        );
         return Ok(());
     }
     let admitted = admit_rolling_lifecycle_delete_asset_ids(
@@ -7541,6 +7553,7 @@ fn prepare_delete_items(
         for asset_id in chunk {
             let asset_id = asset_id.clone();
             let delete_operator = config.delete_operator.clone();
+            let auto_approve = config.auto_delete && config.auto_approve_fully_gated;
             let approved = Arc::clone(&approved);
             let snapshot = match manifest.snapshot_record(&asset_id) {
                 Ok(snapshot) => snapshot,
@@ -7552,7 +7565,13 @@ fn prepare_delete_items(
             handles.push((
                 asset_id.clone(),
                 thread::spawn(move || {
-                    prepare_delete_item_snapshot(&delete_operator, &approved, snapshot, &asset_id)
+                    prepare_delete_item_snapshot(
+                        &delete_operator,
+                        &approved,
+                        auto_approve,
+                        snapshot,
+                        &asset_id,
+                    )
                 }),
             ));
         }
@@ -7586,11 +7605,17 @@ fn delete_prepare_worker_count(config: &MonitorConfig, queued_assets: usize) -> 
 fn prepare_delete_item_snapshot(
     delete_operator: &str,
     approved: &BTreeSet<String>,
+    auto_approve: bool,
     mut snapshot: Manifest,
     asset_id: &str,
 ) -> Result<DeletePreparationOutcome, MonitorError> {
-    let (prepared, changed) =
-        prepare_delete_item(delete_operator, approved, &mut snapshot, asset_id)?;
+    let (prepared, changed) = prepare_delete_item_with_policy(
+        delete_operator,
+        approved,
+        auto_approve,
+        &mut snapshot,
+        asset_id,
+    )?;
     let checkpoint_record = if changed {
         Some(snapshot.get(asset_id)?.clone())
     } else {
@@ -7604,9 +7629,97 @@ fn prepare_delete_item_snapshot(
 
 /// Approval comes only from the operator's approval file, never from the
 /// monitor: a record is approved here only when that file names it.
+#[cfg(test)]
 fn prepare_delete_item(
     delete_operator: &str,
     approved: &BTreeSet<String>,
+    manifest: &mut Manifest,
+    asset_id: &str,
+) -> Result<(Option<PreparedDeleteItem>, bool), MonitorError> {
+    prepare_delete_item_with_policy(delete_operator, approved, false, manifest, asset_id)
+}
+
+/// Why a record may not be auto-approved, or `None` when every gate passes.
+/// Checked before approval; `approve_delete` and the prevalidated delete
+/// (which re-hashes the RAW on the NAS) still run afterwards.
+pub(crate) fn auto_approval_block_reason(
+    manifest: &Manifest,
+    asset_id: &str,
+) -> Option<&'static str> {
+    auto_approval_block_reason_with(manifest, asset_id, rolling_network_paused())
+}
+
+fn auto_approval_block_reason_with(
+    manifest: &Manifest,
+    asset_id: &str,
+    network_paused: bool,
+) -> Option<&'static str> {
+    let Ok(record) = manifest.get(asset_id) else {
+        return Some("missing_record");
+    };
+    if network_paused {
+        return Some("network_paused");
+    }
+    if remote_mutation_blocked(record) {
+        return Some("operation_hold");
+    }
+    if !record.failures.is_empty() {
+        return Some("failure_history");
+    }
+    let text = |proof: &str, field: &str| {
+        record
+            .proofs
+            .get(proof)
+            .and_then(|value| value.get(field))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+    };
+    let flag = |proof: &str, field: &str| {
+        record
+            .proofs
+            .get(proof)
+            .and_then(|value| value.get(field))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    let Some(heic_sha) = text("heic", "heic_sha256") else {
+        return Some("heic_proof_missing");
+    };
+    if text("upload", "uploaded_heic_sha256") != Some(heic_sha) {
+        return Some("upload_hash_mismatch");
+    }
+    if !(flag("heic", "heif_info_ok")
+        && flag("heic", "visual_content_ok")
+        && flag("heic", "visual_match_ok"))
+    {
+        return Some("quality_unverified");
+    }
+    if text("remote_readback", "matched_heic_sha256") != Some(heic_sha)
+        || !crate::workflow::remote_readback_is_verified(manifest, asset_id).unwrap_or(false)
+    {
+        return Some("readback_unverified");
+    }
+    if text("icloudpd_local_mirror", "uploaded_heic_sha256") != Some(heic_sha) {
+        return Some("mirror_unverified");
+    }
+    if text("nas", "sha256").is_none() {
+        return Some("nas_proof_missing");
+    }
+    let raw_resources = record
+        .proofs
+        .get("original_asset")
+        .and_then(|value| value.get("raw_resource_count"))
+        .and_then(Value::as_u64);
+    if raw_resources != Some(1) {
+        return Some("raw_resources_not_all_hashed");
+    }
+    None
+}
+
+fn prepare_delete_item_with_policy(
+    delete_operator: &str,
+    approved: &BTreeSet<String>,
+    auto_approve: bool,
     manifest: &mut Manifest,
     asset_id: &str,
 ) -> Result<(Option<PreparedDeleteItem>, bool), MonitorError> {
@@ -7615,11 +7728,31 @@ fn prepare_delete_item(
         mark_delete_eligible(manifest, asset_id)?;
         changed = true;
     }
-    if manifest.get(asset_id)?.state == State::DeleteEligible
-        && original_record_name(manifest, asset_id).is_some_and(|name| approved.contains(&name))
-    {
-        approve_delete(manifest, asset_id, delete_operator)?;
-        changed = true;
+    if manifest.get(asset_id)?.state == State::DeleteEligible {
+        let file_approved =
+            original_record_name(manifest, asset_id).is_some_and(|name| approved.contains(&name));
+        let operator = if file_approved {
+            Some(delete_operator.to_string())
+        } else if auto_approve {
+            match auto_approval_block_reason(manifest, asset_id) {
+                None => Some(format!("auto-gated:{delete_operator}")),
+                Some(reason) => {
+                    let now = current_unix_seconds();
+                    log_monitor_event(
+                        "delete_auto_approval_blocked",
+                        now,
+                        json!({"asset_id": asset_id, "reason_code": reason}),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(operator) = operator {
+            approve_delete(manifest, asset_id, &operator)?;
+            changed = true;
+        }
     }
     if manifest.get(asset_id)?.state != State::DeleteApproved {
         return Ok((None, changed));
@@ -17982,6 +18115,161 @@ printf '%s\n' "$workspace" >> '{}'
             manifest.get("asset-a").expect("record should exist").state,
             State::UploadVerified
         );
+    }
+
+    fn auto_gate_manifest(raw_root: &Path) -> Manifest {
+        let mut manifest = Manifest::new();
+        manifest.upsert_trusted(upload_verified_delete_ready_record("asset-a", raw_root));
+        manifest
+    }
+
+    #[test]
+    fn auto_approve_prepares_only_a_fully_gated_asset() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut manifest = auto_gate_manifest(tempdir.path());
+        assert_eq!(
+            auto_approval_block_reason_with(&manifest, "asset-a", false),
+            None
+        );
+
+        let (prepared, _) = prepare_delete_item_with_policy(
+            "op",
+            &BTreeSet::new(),
+            false,
+            &mut manifest,
+            "asset-a",
+        )
+        .unwrap();
+        assert!(
+            prepared.is_none(),
+            "auto-approve off and no approval file approves nothing"
+        );
+        assert_eq!(
+            manifest.get("asset-a").unwrap().state,
+            State::DeleteEligible
+        );
+
+        let (prepared, changed) =
+            prepare_delete_item_with_policy("op", &BTreeSet::new(), true, &mut manifest, "asset-a")
+                .unwrap();
+        assert!(changed);
+        assert!(
+            prepared.is_some(),
+            "a fully gated asset is auto-approved and prevalidated"
+        );
+        assert_eq!(
+            manifest.get("asset-a").unwrap().state,
+            State::DeleteApproved
+        );
+    }
+
+    #[test]
+    fn auto_approve_blocks_on_any_single_gate_failure() {
+        type Breaker = fn(&mut AssetRecord);
+        let cases: Vec<(&str, Breaker)> = vec![
+            ("operation_hold", |r| {
+                r.proofs.insert(
+                    crate::operation_hold::OPERATION_HOLD_PROOF_NAME.to_string(),
+                    json!({"reason": "test"}),
+                );
+            }),
+            ("failure_history", |r| {
+                r.failures.push(crate::manifest::FailureRecord {
+                    stage: "upload".to_string(),
+                    message: "boom".to_string(),
+                    recorded_at: "0".to_string(),
+                    kind: None,
+                });
+            }),
+            ("upload_hash_mismatch", |r| {
+                r.proofs.get_mut("upload").unwrap()["uploaded_heic_sha256"] = json!("other");
+            }),
+            ("quality_unverified", |r| {
+                r.proofs.get_mut("heic").unwrap()["visual_match_ok"] = json!(false);
+            }),
+            ("quality_unverified", |r| {
+                r.proofs.get_mut("heic").unwrap()["visual_content_ok"] = json!(false);
+            }),
+            ("readback_unverified", |r| {
+                r.proofs.remove("remote_readback");
+            }),
+            ("readback_unverified", |r| {
+                r.proofs.get_mut("remote_readback").unwrap()["matched_heic_sha256"] =
+                    json!("other");
+            }),
+            ("mirror_unverified", |r| {
+                r.proofs.get_mut("icloudpd_local_mirror").unwrap()["uploaded_heic_sha256"] =
+                    json!("other");
+            }),
+            ("nas_proof_missing", |r| {
+                r.proofs.get_mut("nas").unwrap()["sha256"] = json!("");
+            }),
+            ("raw_resources_not_all_hashed", |r| {
+                r.proofs.get_mut("original_asset").unwrap()["raw_resource_count"] = json!(2);
+            }),
+        ];
+        for (expected, breaker) in cases {
+            let tempdir = tempfile::tempdir().unwrap();
+            let mut manifest = auto_gate_manifest(tempdir.path());
+            let mut record = manifest.get("asset-a").unwrap().clone();
+            breaker(&mut record);
+            manifest.upsert_trusted(record);
+            assert_eq!(
+                auto_approval_block_reason_with(&manifest, "asset-a", false),
+                Some(expected)
+            );
+            let outcome = prepare_delete_item_with_policy(
+                "op",
+                &BTreeSet::new(),
+                true,
+                &mut manifest,
+                "asset-a",
+            );
+            assert!(
+                matches!(outcome, Ok((None, _)) | Err(_)),
+                "{expected}: a gate failure must never prepare a delete"
+            );
+            assert_ne!(
+                manifest.get("asset-a").unwrap().state,
+                State::DeleteApproved,
+                "{expected}: a gate failure must never approve"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_approve_blocks_while_network_is_paused_for_auth() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let manifest = auto_gate_manifest(tempdir.path());
+        assert_eq!(
+            auto_approval_block_reason_with(&manifest, "asset-a", true),
+            Some("network_paused")
+        );
+        assert!(provider_auth_rejection_text(
+            "CloudKit records/modify returned HTTP 401 during delete"
+        ));
+        assert!(provider_auth_rejection_text(
+            "CloudKit records/query returned HTTP 403 during lookup"
+        ));
+    }
+
+    #[test]
+    fn auto_approve_nas_raw_change_after_proof_blocks_the_delete() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut manifest = auto_gate_manifest(tempdir.path());
+        let raw_path = manifest.get("asset-a").unwrap().raw_path.clone();
+        fs::write(&raw_path, vec![b'z'; 100]).unwrap();
+        set_file_mtime(&raw_path, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+        let outcome =
+            prepare_delete_item_with_policy("op", &BTreeSet::new(), true, &mut manifest, "asset-a");
+        assert_eq!(
+            auto_approval_block_reason_with(&manifest, "asset-a", false),
+            None
+        );
+        let error = outcome.err().expect(
+            "a NAS RAW whose bytes no longer match its proof must never be prepared for delete",
+        );
+        eprintln!("nas mismatch blocked: {error}");
     }
 
     #[test]

@@ -148,6 +148,8 @@ pub struct LogStats {
     pub http_status_counts: BTreeMap<String, u64>,
     pub error_reason_counts: BTreeMap<String, u64>,
     pub stage_reason_counts: BTreeMap<String, u64>,
+    pub delete_pauses: u64,
+    pub delete_bytes_saved: u64,
     pub max_worker_slots: u64,
     pub max_network_slots: u64,
     pub max_queue_depth: u64,
@@ -299,6 +301,23 @@ pub fn log_stats<'a>(
                 stats.last_success_unix_seconds =
                     Some(stats.last_success_unix_seconds.map_or(at, |v| v.max(at)));
             }
+            "delete_auto_approval_blocked" => {
+                let code = fields
+                    .get("reason_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                *stats
+                    .stage_reason_counts
+                    .entry(format!("auto_approve:{code}"))
+                    .or_default() += 1;
+            }
+            "delete_paused" => stats.delete_pauses += 1,
+            "delete_batch_finished" => {
+                stats.delete_bytes_saved += fields
+                    .get("bytes_saved")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
             "scan_finished" => {
                 stats.assets_deleted += fields
                     .get("originals_deleted")
@@ -391,6 +410,27 @@ pub fn health_alerts(
                 ),
             });
         }
+    }
+    if logs.delete_pauses > 0 {
+        alerts.push(HealthAlert {
+            code: "delete_paused",
+            detail: format!(
+                "{} delete passes skipped while network was paused",
+                logs.delete_pauses
+            ),
+        });
+    }
+    let blocked: u64 = logs
+        .stage_reason_counts
+        .iter()
+        .filter(|(key, _)| key.starts_with("auto_approve:"))
+        .map(|(_, value)| value)
+        .sum();
+    if blocked >= 25 {
+        alerts.push(HealthAlert {
+            code: "gate_failures_spike",
+            detail: format!("{blocked} assets failed an auto-approve delete gate in the window"),
+        });
     }
     let (mut total, mut failed) = (0u64, 0u64);
     for results in logs.stage_results.values() {
