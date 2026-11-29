@@ -582,6 +582,15 @@ fn source_proofs_are_valid(
     source_proofs_are_valid_with_min_age(record, nas, source_age, MIN_RAW_AGE_SECONDS)
 }
 
+#[cfg(test)]
+pub(crate) fn source_proofs_are_valid_for_tests(
+    record: &AssetRecord,
+    nas: &NasRawProof,
+    source_age: &SourceAgeProof,
+) -> bool {
+    source_proofs_are_valid(record, nas, source_age)
+}
+
 fn source_proofs_are_valid_with_min_age(
     record: &AssetRecord,
     nas: &NasRawProof,

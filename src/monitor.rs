@@ -47,7 +47,7 @@ use crate::manifest_lock::{
 };
 use crate::metrics::VerifiedMetrics;
 use crate::operation_hold::{blocks_scheduled_remote_mutation, remote_mutation_blocked};
-use crate::proof::{MIN_RAW_AGE_DAYS, NasRawProof, ProofError};
+use crate::proof::{MIN_RAW_AGE_DAYS, MIN_RAW_AGE_SECONDS, NasRawProof, ProofError};
 use crate::reconciliation::{
     OriginalAssetResolutionBatch, OriginalAssetResolutionBatchSummary, OriginalAssetResolutionError,
 };
@@ -1287,6 +1287,21 @@ pub fn run_monitor_once(
         started_unix_seconds: started,
         ..MonitorScanSummary::default()
     };
+    let refreshed = refresh_legacy_source_age_proofs(&mut manifest, started)?;
+    if !refreshed.refreshed.is_empty() {
+        checkpoint_manifest_state(&state_store, &manifest)?;
+    }
+    if !refreshed.refreshed.is_empty() || !refreshed.skipped.is_empty() {
+        let mut skipped = BTreeMap::<&str, u64>::new();
+        for (_, reason) in &refreshed.skipped {
+            *skipped.entry(reason).or_default() += 1;
+        }
+        log_monitor_event(
+            "legacy_source_age_refreshed",
+            started,
+            json!({"refreshed": refreshed.refreshed.len(), "skipped": skipped}),
+        );
+    }
     if let Some(index) = nas_index_handle {
         log_nas_index_status(config, index, &manifest, started);
     }
@@ -5137,6 +5152,142 @@ fn persist_asset_record(
         }),
     );
     Ok(())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LegacySourceAgeRefresh {
+    pub refreshed: Vec<String>,
+    pub skipped: Vec<(String, &'static str)>,
+}
+
+/// Proof keys that mean a record has moved past source verification. A
+/// legacy source-age proof is only restated before any of these exist.
+const SOURCE_AGE_REFRESH_BLOCKING_PROOFS: [&str; 7] = [
+    "original_asset",
+    "original_asset_resolution",
+    "upload",
+    "remote_readback",
+    "delete_eligibility",
+    "delete_approval",
+    "delete",
+];
+
+/// Restates source-age proofs written under the old 1-day minimum under the
+/// current `MIN_RAW_AGE_SECONDS` policy. This never relaxes anything: each
+/// record is re-verified live first (same path, size and mtime, the RAW
+/// re-hashed to the proven SHA-256, and at least the current minimum age), and
+/// both proofs are rewritten as a fresh verification at `now`. Records that
+/// fail any check are left exactly as they are.
+pub(crate) fn refresh_legacy_source_age_proofs(
+    manifest: &mut Manifest,
+    now: u64,
+) -> Result<LegacySourceAgeRefresh, MonitorError> {
+    let candidates: Vec<String> = manifest
+        .records()
+        .values()
+        .filter(|record| matches!(record.state, State::NasVerified | State::ConversionVerified))
+        .filter(|record| {
+            record
+                .proofs
+                .get("source_age")
+                .and_then(|value| serde_json::from_value::<SourceAgeProof>(value.clone()).ok())
+                .is_some_and(|proof| proof.min_age_seconds < MIN_RAW_AGE_SECONDS)
+        })
+        .map(|record| record.asset_id.clone())
+        .collect();
+    let mut out = LegacySourceAgeRefresh::default();
+    for asset_id in candidates {
+        let record = manifest.get(&asset_id)?.clone();
+        let skip =
+            |out: &mut LegacySourceAgeRefresh, reason| out.skipped.push((asset_id.clone(), reason));
+        if SOURCE_AGE_REFRESH_BLOCKING_PROOFS
+            .iter()
+            .any(|key| record.proofs.contains_key(*key))
+        {
+            skip(&mut out, "past_source_verification");
+            continue;
+        }
+        if remote_mutation_blocked(&record) {
+            skip(&mut out, "operation_hold");
+            continue;
+        }
+        let Some(nas) = record
+            .proofs
+            .get("nas")
+            .and_then(|value| serde_json::from_value::<NasRawProof>(value.clone()).ok())
+        else {
+            skip(&mut out, "nas_proof_unreadable");
+            continue;
+        };
+        let Some(source_age) = record
+            .proofs
+            .get("source_age")
+            .and_then(|value| serde_json::from_value::<SourceAgeProof>(value.clone()).ok())
+        else {
+            skip(&mut out, "source_age_unreadable");
+            continue;
+        };
+        if record.raw_path != nas.canonical_path
+            || source_age.source_captured_unix_seconds != nas.modified_unix_seconds
+        {
+            skip(&mut out, "proofs_disagree");
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&nas.canonical_path) else {
+            skip(&mut out, "raw_missing");
+            continue;
+        };
+        let live_mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs());
+        if !meta.is_file()
+            || meta.len() != nas.size_bytes
+            || live_mtime != Some(nas.modified_unix_seconds)
+        {
+            skip(&mut out, "raw_changed");
+            continue;
+        }
+        let age = now.saturating_sub(nas.modified_unix_seconds);
+        if age < MIN_RAW_AGE_SECONDS {
+            skip(&mut out, "younger_than_current_minimum");
+            continue;
+        }
+        match crate::nas_index::sha256_file(&nas.canonical_path) {
+            Ok(sha) if sha == nas.sha256 => {}
+            Ok(_) => {
+                skip(&mut out, "raw_hash_changed");
+                continue;
+            }
+            Err(_) => {
+                skip(&mut out, "raw_unreadable");
+                continue;
+            }
+        }
+        let mut updated = record.clone();
+        let fresh_nas = NasRawProof {
+            age_seconds: age,
+            ..nas
+        };
+        let fresh_age = SourceAgeProof {
+            source_captured_unix_seconds: fresh_nas.modified_unix_seconds,
+            verified_at_unix_seconds: now,
+            min_age_seconds: MIN_RAW_AGE_SECONDS,
+        };
+        let (Ok(nas_value), Ok(age_value)) = (
+            serde_json::to_value(&fresh_nas),
+            serde_json::to_value(&fresh_age),
+        ) else {
+            skip(&mut out, "proof_encode_failed");
+            continue;
+        };
+        updated.proofs.insert("nas".to_string(), nas_value);
+        updated.proofs.insert("source_age".to_string(), age_value);
+        manifest.upsert_trusted(updated);
+        out.refreshed.push(asset_id);
+    }
+    Ok(out)
 }
 
 fn checkpoint_manifest_state(
@@ -13154,6 +13305,94 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
     use url::Url;
+
+    fn legacy_source_age_fixture(dir: &Path, name: &str, bytes: &[u8], mtime: u64) -> AssetRecord {
+        let raw = dir.join(name);
+        fs::write(&raw, bytes).unwrap();
+        set_file_mtime(&raw, FileTime::from_unix_time(mtime as i64, 0)).unwrap();
+        let sha = crate::nas_index::sha256_file(&raw).unwrap();
+        let mut record = AssetRecord::new(format!("raw-{name}"), raw.clone());
+        record.state = State::NasVerified;
+        record.proofs.insert(
+            "nas".to_string(),
+            json!({
+                "canonical_path": raw,
+                "relative_path": name,
+                "size_bytes": bytes.len() as u64,
+                "modified_unix_seconds": mtime,
+                "age_seconds": 2 * 86_400u64,
+                "sha256": sha,
+            }),
+        );
+        record.proofs.insert(
+            "source_age".to_string(),
+            json!({
+                "source_captured_unix_seconds": mtime,
+                "verified_at_unix_seconds": mtime + 2 * 86_400,
+                "min_age_seconds": 86_400u64,
+            }),
+        );
+        record
+    }
+
+    #[test]
+    fn legacy_source_age_proofs_are_restated_only_after_live_reverification() {
+        let dir = std::env::temp_dir().join(format!("legacy-age-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000u64;
+        let old = now - 60 * 86_400;
+        let young = now - 10 * 86_400;
+        let good = legacy_source_age_fixture(&dir, "good.DNG", b"good-raw", old);
+        let changed = legacy_source_age_fixture(&dir, "changed.DNG", b"changed-raw", old);
+        // Same size and mtime, different bytes: only the re-hash can catch it.
+        fs::write(&changed.raw_path, b"CHANGED-raw").unwrap();
+        set_file_mtime(&changed.raw_path, FileTime::from_unix_time(old as i64, 0)).unwrap();
+        let young_rec = legacy_source_age_fixture(&dir, "young.DNG", b"young-raw", young);
+        let mut uploaded = legacy_source_age_fixture(&dir, "uploaded.DNG", b"uploaded-raw", old);
+        uploaded.proofs.insert("upload".to_string(), json!({}));
+        let mut manifest = Manifest::new();
+        for record in [
+            good.clone(),
+            changed.clone(),
+            young_rec.clone(),
+            uploaded.clone(),
+        ] {
+            manifest.upsert_trusted(record);
+        }
+
+        let out = refresh_legacy_source_age_proofs(&mut manifest, now).unwrap();
+
+        assert_eq!(out.refreshed, vec![good.asset_id.clone()]);
+        let mut skipped = out.skipped.clone();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            vec![
+                (changed.asset_id.clone(), "raw_hash_changed"),
+                (uploaded.asset_id.clone(), "past_source_verification"),
+                (young_rec.asset_id.clone(), "younger_than_current_minimum"),
+            ]
+        );
+        let refreshed = manifest.get(&good.asset_id).unwrap();
+        let nas: NasRawProof = serde_json::from_value(refreshed.proofs["nas"].clone()).unwrap();
+        let age: SourceAgeProof =
+            serde_json::from_value(refreshed.proofs["source_age"].clone()).unwrap();
+        assert_eq!(age.min_age_seconds, MIN_RAW_AGE_SECONDS);
+        assert_eq!(age.verified_at_unix_seconds, now);
+        assert_eq!(nas.age_seconds, now - old);
+        assert!(crate::reconciliation::source_proofs_are_valid_for_tests(
+            refreshed, &nas, &age
+        ));
+        // Untouched records keep their legacy proofs byte for byte.
+        for record in [&changed, &young_rec, &uploaded] {
+            assert_eq!(
+                manifest.get(&record.asset_id).unwrap().proofs,
+                record.proofs
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Writes an operator approval covering the fixture originals
     /// (`CPLAsset-<asset id>`) used by the delete tests.
