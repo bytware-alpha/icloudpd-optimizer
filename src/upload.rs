@@ -339,6 +339,13 @@ impl CloudKitDeleteSession {
     /// of keeping its own snapshot file.
     pub fn bound_to(&self, destination: &CloudKitLibraryDestination) -> Result<Self, UploadError> {
         validate_library_destination(destination)?;
+        if owned_shared_sync_in_private_scope(destination)
+            && OWN_ACCOUNT.get().map(|(own_dsid, _)| own_dsid.as_str()) != Some(self.dsid.as_str())
+        {
+            return Err(UploadError::InvalidSession(
+                "SharedSync zones must use the shared CloudKit database scope".to_string(),
+            ));
+        }
         let mut bound = self.clone();
         bound.database_scope = destination.database_scope;
         bound.zone = destination.clone();
@@ -7069,6 +7076,13 @@ mod tests {
             ))
             .is_err()
         );
+        // Binding the account's own PrimarySync session to the owned zone works;
+        // a session from another account cannot be bound to it.
+        let bound = not_primary.bound_to(&shared_private(Some(own))).unwrap();
+        assert_eq!(bound.database_scope, CloudKitDatabaseScope::Private);
+        let mut stranger = not_primary.clone();
+        stranger.dsid = "999999".to_string();
+        assert!(stranger.bound_to(&shared_private(Some(own))).is_err());
         // Requests for the owned zone go to the private database; any other
         // SharedSync zone named in a payload still routes to shared scope.
         let payload = json!({"zoneID": {"zoneName": zone, "ownerRecordName": own}});

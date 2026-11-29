@@ -952,6 +952,15 @@ impl MonitorConfig {
                 ),
             });
         }
+        if let Some(primary) = &self.primary_delete_session_path {
+            crate::upload::register_own_account_from_primary_session(primary).map_err(|error| {
+                MonitorError::InvalidConfig {
+                    message: format!(
+                        "primary_delete_session_path is not a usable own-account session: {error}"
+                    ),
+                }
+            })?;
+        }
         if let Some(library) = &self.library {
             crate::upload::validate_library_destination(library).map_err(|_| {
                 MonitorError::InvalidConfig {
@@ -1233,9 +1242,6 @@ pub fn run_monitor_once(
     MIRROR_WAIT_FOR_ICLOUDPD.store(config.mirror_wait_for_icloudpd_download, Ordering::Relaxed);
     NAS_INDEX_REQUIRED_FOR_DELETE.store(config.nas_index_required_for_delete, Ordering::Relaxed);
     let nas_index_handle = ensure_nas_indexer(config);
-    if let Some(primary) = &config.primary_delete_session_path {
-        crate::upload::register_own_account_from_primary_session(primary)?;
-    }
     check_session_expiry(config, current_unix_seconds());
     let preclassified_state =
         if AssetStateStore::db_path_for_manifest(&config.manifest_path).exists() {
