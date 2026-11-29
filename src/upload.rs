@@ -45,7 +45,18 @@ static OWN_ACCOUNT: std::sync::OnceLock<(String, String)> = std::sync::OnceLock:
 pub fn register_own_account_from_primary_session(path: &Path) -> Result<(), UploadError> {
     let session = load_cloudkit_delete_session(path)?;
     let owner = own_account_from_session(&session)?;
-    register_own_account(owner)
+    register_own_account(owner)?;
+    let _ = OWN_ACCOUNT_SESSION_PATH.set(path.to_path_buf());
+    Ok(())
+}
+
+/// Path of the session the own account was registered from, so child
+/// processes (which start with an empty registration) can register the same
+/// identity before validating an owned private SharedSync destination.
+static OWN_ACCOUNT_SESSION_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn own_account_session_path() -> Option<PathBuf> {
+    OWN_ACCOUNT_SESSION_PATH.get().cloned()
 }
 
 fn own_account_from_session(

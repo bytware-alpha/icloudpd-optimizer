@@ -6313,6 +6313,7 @@ fn run_upload_proof_direct_child_response_executable_with_timeout(
             }
         })?,
         session_path: session_path.to_path_buf(),
+        own_account_session_path: crate::upload::own_account_session_path(),
     })
     .map_err(|source| MonitorError::CommandFailed {
         program: "icloudpd-optimizer",
@@ -6343,6 +6344,9 @@ fn run_upload_proof_child_executable_with_timeout(
         .arg(asset_id)
         .arg("--session")
         .arg(session_path);
+    if let Some(own) = crate::upload::own_account_session_path() {
+        command.arg("--own-account-session").arg(own);
+    }
 
     let output = run_upload_child_with_timeout(asset_id, command, timeout_seconds)?;
     if !output.status.success() {

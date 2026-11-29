@@ -124,6 +124,10 @@ pub(crate) struct UploadProofChildInput {
     pub expected_record_updated_at: String,
     pub expected_record_sha256: String,
     pub session_path: PathBuf,
+    /// The parent's own-account session; the child registers it so an owned
+    /// private SharedSync destination validates exactly as in the parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_account_session_path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -1161,6 +1165,8 @@ struct WorkflowUploadHeicArgs {
         help = "External Photos upload session JSON; not produced by icloudpd"
     )]
     session: PathBuf,
+    #[arg(long, value_name = "PATH", hide = true)]
+    own_account_session: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1607,6 +1613,9 @@ fn run_upload_proof_child_protocol<R: Read, W: Write>(
         || upload_proof_child_record_sha256(record)? != input.expected_record_sha256
     {
         return Err(CliError::InvalidPrivateChildProtocol);
+    }
+    if let Some(own) = &input.own_account_session_path {
+        crate::upload::register_own_account_from_primary_session(own)?;
     }
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &input.asset_id)?;
     let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?.with_capture_time(
@@ -9223,7 +9232,44 @@ mod upload_proof_child_protocol_tests {
             expected_record_updated_at: record.updated_at.clone(),
             expected_record_sha256: upload_proof_child_record_sha256(record).unwrap(),
             session_path: session_path.to_path_buf(),
+            own_account_session_path: None,
         }
+    }
+
+    #[test]
+    fn private_upload_child_input_without_own_account_path_still_decodes() {
+        let json = serde_json::json!({
+            "version": UPLOAD_PROOF_CHILD_PROTOCOL_VERSION,
+            "asset_id": "a",
+            "trusted_state_manifest_path": "/m.json",
+            "expected_state": "conversion_verified",
+            "expected_record_updated_at": "1.000000000Z",
+            "expected_record_sha256": "0".repeat(64),
+            "session_path": "/s.json",
+        });
+        let input: UploadProofChildInput = serde_json::from_value(json).unwrap();
+        assert!(input.own_account_session_path.is_none());
+    }
+
+    #[test]
+    fn private_upload_child_registers_own_account_first_and_fails_closed_on_a_bad_session() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let manifest_path = tempdir.path().join("manifest.json");
+        let store =
+            AssetStateStore::open_writer(&manifest_path, "test-writer", Duration::from_secs(30))
+                .unwrap();
+        let mut record = AssetRecord::new("asset", tempdir.path().join("asset.DNG"));
+        record.state = State::ConversionVerified;
+        store.persist_record_trusted(&record).unwrap();
+        let persisted = store.load().unwrap().get("asset").unwrap().clone();
+        let mut input = child_input(
+            &manifest_path,
+            &persisted,
+            &tempdir.path().join("missing-session.json"),
+        );
+        input.own_account_session_path = Some(tempdir.path().join("missing-own-session.json"));
+        let error = run_child(&input).expect_err("an unusable own-account session must fail");
+        assert!(matches!(error, CliError::Upload(_)), "{error:?}");
     }
 
     fn run_child(input: &UploadProofChildInput) -> Result<(), CliError> {
@@ -11275,6 +11321,9 @@ fn workflow_heic_verified(args: WorkflowHeicVerifiedArgs) -> Result<(), CliError
 }
 
 fn workflow_upload_heic(args: WorkflowUploadHeicArgs) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
     let mut manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let baseline = manifest.clone();
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &args.asset_id)?;
@@ -11297,6 +11346,9 @@ fn workflow_upload_heic_proof<W: Write>(
     args: WorkflowUploadHeicArgs,
     writer: &mut W,
 ) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
     let manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &args.asset_id)?;
     let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?.with_capture_time(
