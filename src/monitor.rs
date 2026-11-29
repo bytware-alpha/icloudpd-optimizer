@@ -11351,12 +11351,28 @@ fn local_mirror_work_disposition(
     icloudpd_local_mirror_proof_disposition(manifest, &record.asset_id)
 }
 
+/// A converted record whose HEIC came from the historical native-RAW path and
+/// was never uploaded. Upload dispatch refuses it on every attempt, so it must
+/// not take a lifecycle slot from work that can progress. It stays held as is.
+fn undispatchable_historical_conversion(record: &AssetRecord) -> bool {
+    if record.state != State::ConversionVerified || record.proofs.contains_key("upload") {
+        return false;
+    }
+    record
+        .proofs
+        .get("conversion")
+        .and_then(|conversion| conversion.get("source_binding"))
+        .is_some_and(|binding| {
+            binding.as_str() == Some("native_raw") || binding.get("native_raw").is_some()
+        })
+}
+
 fn is_lifecycle_continuation_candidate(
     manifest: &Manifest,
     record: &AssetRecord,
     auto_delete: bool,
 ) -> bool {
-    if blocks_scheduled_remote_mutation(record) {
+    if blocks_scheduled_remote_mutation(record) || undispatchable_historical_conversion(record) {
         return false;
     }
     (record.state == State::Failed && adjusted_source_required_proof(record).is_ok())
@@ -28057,6 +28073,40 @@ printf '%s\n' "$workspace" >> '{}'
 #[cfg(test)]
 mod per_photo_hold_scheduling_tests {
     use super::*;
+
+    #[test]
+    fn historical_native_raw_conversions_without_an_upload_do_not_take_lifecycle_slots() {
+        let mut manifest = Manifest::new();
+        for (id, binding, uploaded) in [
+            (
+                "a-native-object",
+                json!({"native_raw": {"nas_raw_sha256": "x"}}),
+                false,
+            ),
+            ("b-native-string", json!("native_raw"), false),
+            ("c-preview", json!("embedded_preview"), false),
+            (
+                "d-native-uploaded",
+                json!({"native_raw": {"nas_raw_sha256": "y"}}),
+                true,
+            ),
+        ] {
+            let mut record = AssetRecord::new(id, format!("/raw/{id}.DNG"));
+            record.state = State::ConversionVerified;
+            record
+                .proofs
+                .insert("conversion".to_string(), json!({"source_binding": binding}));
+            if uploaded {
+                record.proofs.insert("upload".to_string(), json!({}));
+            }
+            manifest.upsert_trusted(record);
+        }
+        let ids = lifecycle_continuation_asset_ids(&manifest, 10, true);
+        assert!(!ids.contains(&"a-native-object".to_string()));
+        assert!(!ids.contains(&"b-native-string".to_string()));
+        assert!(ids.contains(&"c-preview".to_string()));
+        assert!(ids.contains(&"d-native-uploaded".to_string()));
+    }
     use crate::operation_hold::{HeldRemoteOperation, OperationHold, apply_operation_hold};
     use crate::upload::CloudKitDatabaseScope;
 
