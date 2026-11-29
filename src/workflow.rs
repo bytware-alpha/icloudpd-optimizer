@@ -4165,6 +4165,7 @@ mod per_photo_lifecycle_tests {
         CloudKitUploadedHeicReadTransport,
     };
     use sha2::Digest;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     fn raw_sha() -> String {
@@ -4710,5 +4711,340 @@ mod per_photo_lifecycle_tests {
         crate::operation_hold::release_operation_hold(&mut retry, "held", &hold).unwrap();
         assert_eq!(retry.get("held").unwrap().state, State::ConversionVerified);
         assert!(ensure_upload_dispatch_allowed(&retry, "held").is_ok());
+    }
+
+    fn uploaded_manifest(asset_ids: &[&str]) -> Manifest {
+        let mut manifest = Manifest::new();
+        for asset_id in asset_ids {
+            let mut single = current_conversion_verified(asset_id);
+            record_upload_proof(&mut single, asset_id, upload_proof()).unwrap();
+            manifest.upsert_trusted(single.get(asset_id).unwrap().clone());
+        }
+        manifest
+    }
+
+    fn readback_config(directory: &Path) -> crate::monitor::MonitorConfig {
+        let mut config = crate::monitor::MonitorConfig::new(
+            directory.join("download"),
+            directory.join("manifest.json"),
+            directory.join("heic"),
+        );
+        config.full_lifecycle = true;
+        config.rolling_lifecycle = true;
+        config.auto_delete = false;
+        config.delete_session_path = Some(directory.join("delete-session.json"));
+        config
+    }
+
+    fn good_readback_transport() -> ReadbackTransport {
+        ReadbackTransport {
+            responses: vec![
+                asset_lookup("CPLAsset-heic", "CPLMaster-heic"),
+                master_lookup("CPLMaster-heic", 24),
+            ],
+            bytes: heic_bytes().to_vec(),
+            lookups: 0,
+            downloads: 0,
+        }
+    }
+
+    fn private_session() -> CloudKitDeleteSession {
+        CloudKitDeleteSession::from_json(&delete_session_json("private", "PrimarySync", None))
+            .unwrap()
+    }
+
+    fn open_store(path: &Path, manifest: &Manifest) -> AssetStateStore {
+        let store =
+            AssetStateStore::open_writer(path, "pipeline-test", Duration::from_secs(30)).unwrap();
+        store.persist_manifest_records_trusted(manifest).unwrap();
+        store
+    }
+
+    #[test]
+    fn pipeline_readback_is_due_only_after_upload_and_only_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = readback_config(directory.path());
+        let not_uploaded = current_conversion_verified("pending");
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            not_uploaded.get("pending").unwrap(),
+            &config
+        ));
+        let uploaded = uploaded_manifest(&["up"]);
+        assert!(crate::monitor::rolling_remote_readback_due(
+            uploaded.get("up").unwrap(),
+            &config
+        ));
+        config.rolling_remote_readback = false;
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            uploaded.get("up").unwrap(),
+            &config
+        ));
+        config.rolling_remote_readback = true;
+        config.delete_session_path = None;
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            uploaded.get("up").unwrap(),
+            &config
+        ));
+
+        let config = readback_config(directory.path());
+        let mut done = uploaded.clone();
+        verify_remote_readback(
+            &mut done,
+            "up",
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            done.get("up").unwrap(),
+            &config
+        ));
+    }
+
+    #[test]
+    fn pipeline_readback_commits_proof_for_that_asset_and_persists_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let manifest = uploaded_manifest(&["good", "sibling"]);
+        let sibling_before = manifest.get("sibling").unwrap().clone();
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "good",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(outcome.completed && !outcome.failed);
+        assert_eq!(transport.downloads, 1);
+        assert_eq!(summary.lock().unwrap().remote_readbacks_verified, 1);
+        {
+            let shared = shared.lock().unwrap();
+            assert!(remote_readback_is_verified(&shared, "good").unwrap());
+            assert_eq!(shared.get("good").unwrap().state, State::UploadVerified);
+            assert!(!shared.get("good").unwrap().proofs.contains_key("delete"));
+            assert_eq!(shared.get("sibling").unwrap(), &sibling_before);
+        }
+        drop(store);
+        let loaded = AssetStateStore::open_read_only(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(remote_readback_is_verified(&loaded, "good").unwrap());
+        assert!(!remote_readback_is_verified(&loaded, "sibling").unwrap());
+    }
+
+    #[test]
+    fn pipeline_readback_hash_mismatch_fails_only_that_asset_and_records_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let manifest = uploaded_manifest(&["bad", "good"]);
+        let bad_before = manifest.get("bad").unwrap().clone();
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut wrong = good_readback_transport();
+        wrong.bytes = b"0123456789abcdefghijklmn".to_vec();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "bad",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut wrong,
+        )
+        .unwrap();
+        assert!(outcome.failed && !outcome.completed);
+        assert_eq!(shared.lock().unwrap().get("bad").unwrap(), &bad_before);
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "good",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(outcome.completed);
+        let shared = shared.lock().unwrap();
+        assert!(!remote_readback_is_verified(&shared, "bad").unwrap());
+        assert!(remote_readback_is_verified(&shared, "good").unwrap());
+        assert!(crate::monitor::rolling_remote_readback_due(
+            shared.get("bad").unwrap(),
+            &config
+        ));
+    }
+
+    struct MutatingReadbackTransport {
+        inner: ReadbackTransport,
+        shared: Arc<Mutex<Manifest>>,
+        asset_id: String,
+    }
+
+    impl CloudKitUploadedHeicReadTransport for MutatingReadbackTransport {
+        fn post_records_lookup(
+            &mut self,
+            session: &CloudKitDeleteSession,
+            payload: Value,
+        ) -> Result<Value, UploadError> {
+            let mut shared = self.shared.lock().unwrap();
+            let mut record = shared.get(&self.asset_id).unwrap().clone();
+            record
+                .proofs
+                .insert("concurrent_marker".to_string(), serde_json::json!(true));
+            shared.upsert_trusted(record);
+            drop(shared);
+            self.inner.post_records_lookup(session, payload)
+        }
+
+        fn download_resource(
+            &mut self,
+            session: &CloudKitDeleteSession,
+            download_url: &url::Url,
+            expected_size_bytes: u64,
+        ) -> Result<CloudKitResourceDownload, UploadError> {
+            self.inner
+                .download_resource(session, download_url, expected_size_bytes)
+        }
+    }
+
+    #[test]
+    fn pipeline_readback_does_not_overwrite_a_record_changed_during_the_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let manifest = uploaded_manifest(&["raced"]);
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = MutatingReadbackTransport {
+            inner: good_readback_transport(),
+            shared: Arc::clone(&shared),
+            asset_id: "raced".to_string(),
+        };
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "raced",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(!outcome.completed);
+        let shared = shared.lock().unwrap();
+        let record = shared.get("raced").unwrap();
+        assert!(record.proofs.contains_key("concurrent_marker"));
+        assert!(!record.proofs.contains_key(REMOTE_READBACK_PROOF));
+        assert_eq!(summary.lock().unwrap().remote_readbacks_verified, 0);
+    }
+
+    #[test]
+    fn pipeline_readback_parallel_workers_commit_independently_without_lost_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let ids: Vec<String> = (0..16).map(|index| format!("asset-{index:02}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let manifest = uploaded_manifest(&id_refs);
+        let path = directory.path().join("manifest.json");
+        let store = Arc::new(open_store(&path, &manifest));
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let handles: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, asset_id)| {
+                let (config, store, shared, summary, asset_id) = (
+                    config.clone(),
+                    Arc::clone(&store),
+                    Arc::clone(&shared),
+                    Arc::clone(&summary),
+                    asset_id.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut transport = good_readback_transport();
+                    if index % 4 == 3 {
+                        transport.bytes = b"0123456789abcdefghijklmn".to_vec();
+                    }
+                    crate::monitor::run_rolling_asset_remote_readback_with(
+                        &config,
+                        &store,
+                        &asset_id,
+                        &shared,
+                        &summary,
+                        &private_session(),
+                        &mut transport,
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.completed).count(),
+            12
+        );
+        assert_eq!(outcomes.iter().filter(|outcome| outcome.failed).count(), 4);
+        assert_eq!(summary.lock().unwrap().remote_readbacks_verified, 12);
+        drop(store);
+        let loaded = AssetStateStore::open_read_only(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        for (index, asset_id) in ids.iter().enumerate() {
+            assert_eq!(
+                remote_readback_is_verified(&loaded, asset_id).unwrap(),
+                index % 4 != 3,
+                "{asset_id}"
+            );
+            assert_eq!(loaded.get(asset_id).unwrap().state, State::UploadVerified);
+        }
+    }
+
+    #[test]
+    fn pipeline_readback_skips_a_held_asset() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let mut manifest = uploaded_manifest(&["held"]);
+        let hold = OperationHold::uncertain(
+            HeldRemoteOperation::Move,
+            CloudKitLibraryDestination::primary_sync(),
+            1_800_000_000,
+        )
+        .unwrap();
+        assert!(apply_operation_hold(&mut manifest, "held", hold).unwrap());
+        let before = manifest.get("held").unwrap().clone();
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "held",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(!outcome.attempted && !outcome.completed);
+        assert_eq!(transport.lookups, 0);
+        assert_eq!(shared.lock().unwrap().get("held").unwrap(), &before);
     }
 }

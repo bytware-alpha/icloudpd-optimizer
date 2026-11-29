@@ -211,6 +211,10 @@ fn default_original_resolver_retry_min_age_seconds() -> u64 {
     DEFAULT_ORIGINAL_RESOLVER_RETRY_MIN_AGE_SECONDS
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_max_failed_retry_admissions_per_scan() -> usize {
     DEFAULT_MAX_FAILED_RETRY_ADMISSIONS_PER_SCAN
 }
@@ -305,6 +309,11 @@ pub struct MonitorConfig {
     /// Upper bound on concurrent Apple network stages. Defaults to 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_concurrency: Option<usize>,
+    /// Read each uploaded HEIC back from iCloud inside its own per-asset
+    /// worker once upload and mirror proofs exist. Defaults to true. A
+    /// readback is required before any delete can be approved.
+    #[serde(default = "default_true")]
+    pub rolling_remote_readback: bool,
     #[serde(default)]
     pub mirror_root: Option<PathBuf>,
     #[serde(default = "default_delete_operator")]
@@ -380,6 +389,7 @@ impl MonitorConfig {
             library: None,
             delete_approval_path: None,
             network_concurrency: None,
+            rolling_remote_readback: true,
             mirror_root: None,
             delete_operator: default_delete_operator(),
             max_lifecycle_per_scan: default_max_lifecycle_per_scan(),
@@ -774,6 +784,7 @@ pub struct MonitorScanSummary {
     pub uploads_attempted: u64,
     pub uploads_completed: u64,
     pub mirrors_recorded: u64,
+    pub remote_readbacks_verified: u64,
     pub originals_deleted: u64,
     pub uploaded_heic_bytes: u64,
     pub deleted_raw_bytes: u64,
@@ -2277,11 +2288,11 @@ where
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RollingAssetStepOutcome {
-    attempted: bool,
-    changed: bool,
-    completed: bool,
-    failed: bool,
+pub(crate) struct RollingAssetStepOutcome {
+    pub(crate) attempted: bool,
+    pub(crate) changed: bool,
+    pub(crate) completed: bool,
+    pub(crate) failed: bool,
 }
 
 impl RollingAssetStepOutcome {
@@ -2330,6 +2341,7 @@ struct RollingAssetLifecycleDelta {
     heics_verified: u64,
     uploads_completed: u64,
     mirrors_recorded: u64,
+    remote_readbacks_verified: u64,
     failures: u64,
 }
 
@@ -2342,6 +2354,7 @@ impl RollingAssetLifecycleDelta {
                 RollingAssetStep::VerifyConvertedHeics => self.heics_verified = 1,
                 RollingAssetStep::UploadVerifiedHeics => self.uploads_completed = 1,
                 RollingAssetStep::RecordLocalMirrors => self.mirrors_recorded = 1,
+                RollingAssetStep::VerifyRemoteReadback => self.remote_readbacks_verified = 1,
             }
         }
         if outcome.failed {
@@ -2360,6 +2373,7 @@ enum RollingAssetStep {
     VerifyConvertedHeics,
     UploadVerifiedHeics,
     RecordLocalMirrors,
+    VerifyRemoteReadback,
 }
 
 impl RollingAssetStep {
@@ -2370,6 +2384,7 @@ impl RollingAssetStep {
             Self::VerifyConvertedHeics => "verify_converted_heics",
             Self::UploadVerifiedHeics => "upload_verified_heics",
             Self::RecordLocalMirrors => "record_local_mirrors",
+            Self::VerifyRemoteReadback => "verify_remote_readback",
         }
     }
 }
@@ -2405,6 +2420,7 @@ fn rolling_lifecycle_worker_stage_sequence_from(
         RollingAssetStep::ConvertHeic,
         RollingAssetStep::VerifyConvertedHeics,
         RollingAssetStep::UploadVerifiedHeics,
+        RollingAssetStep::VerifyRemoteReadback,
         RollingAssetStep::RecordLocalMirrors,
     ];
     full_sequence
@@ -2478,6 +2494,7 @@ fn rolling_asset_step_permit_policy(step: RollingAssetStep) -> RollingStagePermi
         RollingAssetStep::VerifyConvertedHeics => RollingStagePermitPolicy::Cpu,
         RollingAssetStep::UploadVerifiedHeics => RollingStagePermitPolicy::Network,
         RollingAssetStep::RecordLocalMirrors => RollingStagePermitPolicy::Mirror,
+        RollingAssetStep::VerifyRemoteReadback => RollingStagePermitPolicy::Network,
     }
 }
 
@@ -2977,6 +2994,9 @@ fn rolling_lifecycle_next_worker_step(
         State::ConversionVerified if record.proofs.contains_key("original_asset") => {
             Some(RollingAssetStep::UploadVerifiedHeics)
         }
+        State::UploadVerified if rolling_remote_readback_due(record, config) => {
+            Some(RollingAssetStep::VerifyRemoteReadback)
+        }
         State::UploadVerified
             if local_mirror_work_disposition(manifest, record)
                 == LocalMirrorWorkDisposition::Repairable =>
@@ -2985,6 +3005,22 @@ fn rolling_lifecycle_next_worker_step(
         }
         _ => None,
     }
+}
+
+/// An upload-verified asset with no remote readback yet gets one read inside
+/// its own worker, right after its upload. Readback only downloads; it never
+/// deletes, and a failure leaves the asset unverified and undeletable.
+pub(crate) fn rolling_remote_readback_due(record: &AssetRecord, config: &MonitorConfig) -> bool {
+    config.full_lifecycle
+        && config.rolling_lifecycle
+        && config.rolling_remote_readback
+        && config.delete_session_path.is_some()
+        && record.state == State::UploadVerified
+        && record.proofs.contains_key("upload")
+        && record.proofs.contains_key("heic")
+        && !record
+            .proofs
+            .contains_key(crate::workflow::REMOTE_READBACK_PROOF)
 }
 
 struct RollingLifecycleWorkerContext<T, F> {
@@ -3254,6 +3290,130 @@ fn run_rolling_asset_step<T: CloudKitAdjustedSourceTransport>(
             execution.manifest,
             execution.summary,
         ),
+        RollingAssetStep::VerifyRemoteReadback => {
+            if rolling_network_paused() {
+                return Ok(RollingAssetStepOutcome::skipped());
+            }
+            let session = load_lane_cloudkit_session(execution.config)?;
+            let mut transport =
+                ReqwestCloudKitReadTransport::new().map_err(MonitorError::Upload)?;
+            run_rolling_asset_remote_readback_with(
+                execution.config,
+                execution.state_store,
+                asset_id,
+                execution.manifest,
+                execution.summary,
+                &session,
+                &mut transport,
+            )
+        }
+    }
+}
+
+/// Reads one uploaded HEIC back from iCloud and records the readback proof for
+/// that asset only. The network read runs without holding the shared manifest
+/// lock; the proof is committed only if the asset record is unchanged since
+/// the snapshot, so concurrent workers cannot overwrite each other.
+pub(crate) fn run_rolling_asset_remote_readback_with<
+    R: crate::upload::CloudKitUploadedHeicReadTransport,
+>(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    asset_id: &str,
+    manifest: &Arc<Mutex<Manifest>>,
+    summary: &Arc<Mutex<MonitorScanSummary>>,
+    session: &CloudKitDeleteSession,
+    transport: &mut R,
+) -> Result<RollingAssetStepOutcome, MonitorError> {
+    if rolling_network_paused() {
+        return Ok(RollingAssetStepOutcome::skipped());
+    }
+    let mut snapshot = {
+        let shared = lock_shared(manifest, "rolling lifecycle manifest")?;
+        let record = shared.get(asset_id)?;
+        if remote_mutation_blocked(record) || !rolling_remote_readback_due(record, config) {
+            return Ok(RollingAssetStepOutcome::skipped());
+        }
+        shared.snapshot_record(asset_id)?
+    };
+    let expected = snapshot.get(asset_id)?.clone();
+    let scan_started = shared_scan_started(summary)?;
+    log_monitor_event(
+        "remote_readback_started",
+        scan_started,
+        json!({"asset_id": asset_id, "mode": "rolling_asset_queue"}),
+    );
+    let started = Instant::now();
+    let result =
+        crate::workflow::verify_remote_readback(&mut snapshot, asset_id, session, transport);
+    let wall_time_millis = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(()) => {
+            let verified_record = snapshot.get(asset_id)?.clone();
+            let committed = {
+                let mut shared = lock_shared(manifest, "rolling lifecycle manifest")?;
+                if shared.get(asset_id)? != &expected {
+                    false
+                } else {
+                    let previous = expected.clone();
+                    shared.upsert_trusted(verified_record);
+                    if !crate::workflow::remote_readback_is_verified(&shared, asset_id)? {
+                        shared.upsert_trusted(previous);
+                        false
+                    } else {
+                        persist_asset_record(
+                            state_store,
+                            &mut shared,
+                            previous,
+                            asset_id,
+                            scan_started,
+                            "remote_readback",
+                        )?;
+                        true
+                    }
+                }
+            };
+            if committed {
+                let mut summary = lock_shared(summary, "rolling lifecycle summary")?;
+                summary.remote_readbacks_verified =
+                    summary.remote_readbacks_verified.saturating_add(1);
+            }
+            log_monitor_event(
+                "remote_readback_finished",
+                scan_started,
+                json!({
+                    "asset_id": asset_id,
+                    "verified": committed,
+                    "wall_time_millis": wall_time_millis,
+                    "mode": "rolling_asset_queue",
+                }),
+            );
+            Ok(if committed {
+                RollingAssetStepOutcome::completed()
+            } else {
+                RollingAssetStepOutcome::skipped()
+            })
+        }
+        Err(error) => {
+            let message = error.to_string();
+            note_provider_auth_rejection(&message);
+            {
+                let mut summary = lock_shared(summary, "rolling lifecycle summary")?;
+                record_monitor_failure(&mut summary, message.clone());
+            }
+            log_monitor_event(
+                "remote_readback_finished",
+                scan_started,
+                json!({
+                    "asset_id": asset_id,
+                    "verified": false,
+                    "error": message,
+                    "wall_time_millis": wall_time_millis,
+                    "mode": "rolling_asset_queue",
+                }),
+            );
+            Ok(RollingAssetStepOutcome::failed(false))
+        }
     }
 }
 
@@ -15284,6 +15444,7 @@ printf '%s\n' "$workspace" >> '{}'
                 RollingAssetStep::ConvertHeic,
                 RollingAssetStep::VerifyConvertedHeics,
                 RollingAssetStep::UploadVerifiedHeics,
+                RollingAssetStep::VerifyRemoteReadback,
                 RollingAssetStep::RecordLocalMirrors,
             ]
         );
@@ -15293,6 +15454,7 @@ printf '%s\n' "$workspace" >> '{}'
                 RollingAssetStep::ConvertHeic,
                 RollingAssetStep::VerifyConvertedHeics,
                 RollingAssetStep::UploadVerifiedHeics,
+                RollingAssetStep::VerifyRemoteReadback,
                 RollingAssetStep::RecordLocalMirrors,
             ]
         );
@@ -15304,6 +15466,7 @@ printf '%s\n' "$workspace" >> '{}'
             ),
             vec![
                 RollingAssetStep::UploadVerifiedHeics,
+                RollingAssetStep::VerifyRemoteReadback,
                 RollingAssetStep::RecordLocalMirrors,
             ]
         );
@@ -15313,6 +15476,16 @@ printf '%s\n' "$workspace" >> '{}'
                 false
             ),
             vec![RollingAssetStep::RecordLocalMirrors]
+        );
+        assert_eq!(
+            rolling_lifecycle_worker_stage_sequence_from(
+                RollingAssetStep::VerifyRemoteReadback,
+                true
+            ),
+            vec![
+                RollingAssetStep::VerifyRemoteReadback,
+                RollingAssetStep::RecordLocalMirrors,
+            ]
         );
     }
 
@@ -16211,6 +16384,7 @@ printf '%s\n' "$workspace" >> '{}'
                 RollingAssetStep::ConvertHeic,
                 RollingAssetStep::VerifyConvertedHeics,
                 RollingAssetStep::UploadVerifiedHeics,
+                RollingAssetStep::VerifyRemoteReadback,
                 RollingAssetStep::RecordLocalMirrors,
             ]
         );
@@ -16221,6 +16395,7 @@ printf '%s\n' "$workspace" >> '{}'
             rolling_lifecycle_worker_stage_sequence(&ready_to_upload, &config),
             vec![
                 RollingAssetStep::UploadVerifiedHeics,
+                RollingAssetStep::VerifyRemoteReadback,
                 RollingAssetStep::RecordLocalMirrors,
             ]
         );
@@ -16272,6 +16447,7 @@ printf '%s\n' "$workspace" >> '{}'
                 RollingAssetStep::ConvertHeic,
                 RollingAssetStep::VerifyConvertedHeics,
                 RollingAssetStep::UploadVerifiedHeics,
+                RollingAssetStep::VerifyRemoteReadback,
                 RollingAssetStep::RecordLocalMirrors,
             ]
         );
@@ -16471,6 +16647,7 @@ printf '%s\n' "$workspace" >> '{}'
                     RollingAssetStep::ConvertHeic,
                     RollingAssetStep::VerifyConvertedHeics,
                     RollingAssetStep::UploadVerifiedHeics,
+                    RollingAssetStep::VerifyRemoteReadback,
                     RollingAssetStep::RecordLocalMirrors,
                 ]
             );
