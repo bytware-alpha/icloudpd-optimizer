@@ -898,7 +898,7 @@ fn sync_parent_directory(_parent: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-fn current_timestamp() -> String {
+pub(crate) fn current_timestamp() -> String {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();

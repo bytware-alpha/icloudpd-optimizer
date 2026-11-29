@@ -5284,6 +5284,8 @@ pub(crate) fn refresh_legacy_source_age_proofs(
         };
         updated.proofs.insert("nas".to_string(), nas_value);
         updated.proofs.insert("source_age".to_string(), age_value);
+        // The durable store only accepts strictly newer records.
+        updated.updated_at = crate::manifest::current_timestamp();
         manifest.upsert_trusted(updated);
         out.refreshed.push(asset_id);
     }
@@ -13351,6 +13353,13 @@ mod tests {
         let young_rec = legacy_source_age_fixture(&dir, "young.DNG", b"young-raw", young);
         let mut uploaded = legacy_source_age_fixture(&dir, "uploaded.DNG", b"uploaded-raw", old);
         uploaded.proofs.insert("upload".to_string(), json!({}));
+        let store_dir = tempfile::tempdir().unwrap();
+        let state_store = AssetStateStore::open_writer(
+            store_dir.path().join("state.json"),
+            "legacy-age-test",
+            Duration::from_secs(60),
+        )
+        .unwrap();
         let mut manifest = Manifest::new();
         for record in [
             good.clone(),
@@ -13361,7 +13370,13 @@ mod tests {
             manifest.upsert_trusted(record);
         }
 
+        checkpoint_manifest_state(&state_store, &manifest).unwrap();
+        let mut manifest = state_store.load_or_import().unwrap();
+
         let out = refresh_legacy_source_age_proofs(&mut manifest, now).unwrap();
+        // The restated proofs must be accepted by the durable store.
+        checkpoint_manifest_state(&state_store, &manifest).unwrap();
+        let manifest = state_store.load_or_import().unwrap();
 
         assert_eq!(out.refreshed, vec![good.asset_id.clone()]);
         let mut skipped = out.skipped.clone();
@@ -13380,6 +13395,7 @@ mod tests {
             serde_json::from_value(refreshed.proofs["source_age"].clone()).unwrap();
         assert_eq!(age.min_age_seconds, MIN_RAW_AGE_SECONDS);
         assert_eq!(age.verified_at_unix_seconds, now);
+        assert!(refreshed.updated_at > good.updated_at);
         assert_eq!(nas.age_seconds, now - old);
         assert!(crate::reconciliation::source_proofs_are_valid_for_tests(
             refreshed, &nas, &age
