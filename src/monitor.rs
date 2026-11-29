@@ -160,6 +160,9 @@ fn ensure_nas_indexer(config: &MonitorConfig) -> Option<&'static Arc<crate::nas_
         return NAS_INDEX.get();
     }
     let index = NAS_INDEX.get()?.clone();
+    if !config.nas_index_background_indexer {
+        return NAS_INDEX.get();
+    }
     let roots = config.nas_index_roots.clone();
     let priority = vec![config.download_root.clone()];
     let interval = config.nas_index_refresh_interval_seconds.max(1);
@@ -687,6 +690,10 @@ pub struct MonitorConfig {
     /// live re-hash right before the delete still runs afterwards.
     #[serde(default)]
     pub nas_index_required_for_delete: bool,
+    /// Run the background indexer in this process. Set false on every lane
+    /// but one when several lanes share one index file; they then only read.
+    #[serde(default = "default_true")]
+    pub nas_index_background_indexer: bool,
     #[serde(default = "default_max_lifecycle_per_scan")]
     pub max_lifecycle_per_scan: usize,
     #[serde(default = "default_max_original_resolver_retries_per_scan")]
@@ -790,6 +797,7 @@ impl MonitorConfig {
             nas_index_hash_bytes_per_pass: default_nas_index_hash_bytes_per_pass(),
             nas_index_stale_after_seconds: default_nas_index_stale_after_seconds(),
             nas_index_required_for_delete: false,
+            nas_index_background_indexer: true,
             smb_url_authority_file: None,
             smb_url_authority_sha256: None,
             smb_expected_mount_root: None,
