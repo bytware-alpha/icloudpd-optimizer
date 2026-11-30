@@ -3707,21 +3707,40 @@ fn parse_cloudkit_delete_state_lookup_response(
                 "records/lookup returned an empty recordChangeTag",
             ));
         }
-        let is_deleted = record
+        // CloudKit omits isDeleted from a lookup of a live record (the field
+        // is only written once set). An omitted field therefore means "not
+        // deleted", but only together with an unchanged recordChangeTag: a
+        // delete always changes the tag, so an omitted field with a changed
+        // tag stays an error and never counts either way.
+        let is_deleted = match record
             .get("fields")
             .and_then(|fields| fields.get("isDeleted"))
-            .and_then(|is_deleted| is_deleted.get("value"))
-            .ok_or(UploadError::InvalidCloudKitDeleteLookupResponse(
-                "records/lookup response missing isDeleted",
-            ))?;
-        let is_deleted = match (is_deleted.as_bool(), is_deleted.as_i64()) {
-            (Some(value), _) => value,
-            (_, Some(0)) => false,
-            (_, Some(1)) => true,
-            _ => {
-                return Err(UploadError::InvalidCloudKitDeleteLookupResponse(
-                    "records/lookup returned malformed isDeleted",
-                ));
+        {
+            None => {
+                if record_change_tag != request.record_change_tag {
+                    return Err(UploadError::InvalidCloudKitDeleteLookupResponse(
+                        "records/lookup response missing isDeleted",
+                    ));
+                }
+                false
+            }
+            Some(field) => {
+                let value =
+                    field
+                        .get("value")
+                        .ok_or(UploadError::InvalidCloudKitDeleteLookupResponse(
+                            "records/lookup returned malformed isDeleted",
+                        ))?;
+                match (value.as_bool(), value.as_i64()) {
+                    (Some(value), _) => value,
+                    (_, Some(0)) => false,
+                    (_, Some(1)) => true,
+                    _ => {
+                        return Err(UploadError::InvalidCloudKitDeleteLookupResponse(
+                            "records/lookup returned malformed isDeleted",
+                        ));
+                    }
+                }
             }
         };
 
@@ -7578,6 +7597,60 @@ mod tests {
         assert!(!described.to_string().contains("_own-account-test-owner"));
         let absent = describe_delete_lookup_record(None, &request);
         assert_eq!(absent["present"], false);
+    }
+
+    #[test]
+    fn delete_lookup_treats_omitted_is_deleted_as_live_only_with_unchanged_tag() {
+        let request = CloudKitDeleteBatchRequest {
+            requests: vec![CloudKitDeleteRequest {
+                record_name: "original".to_string(),
+                record_change_tag: "tag-before".to_string(),
+                database_scope: CloudKitDatabaseScope::Private,
+                zone_name: PRIMARY_SYNC_ZONE.to_string(),
+                owner_record_name: None,
+            }],
+        };
+        // Live record: no isDeleted field, same tag -> unconfirmed, never deleted.
+        let live = json!({"records": [{
+            "recordName": "original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-before",
+            "fields": {}
+        }]});
+        let lookup = parse_cloudkit_delete_state_lookup_response(live, &request).unwrap();
+        assert!(lookup.confirmed_deleted.is_empty());
+        assert_eq!(lookup.unconfirmed.len(), 1);
+        // Same with no fields object at all.
+        let bare = json!({"records": [{
+            "recordName": "original",
+            "recordChangeTag": "tag-before"
+        }]});
+        let lookup = parse_cloudkit_delete_state_lookup_response(bare, &request).unwrap();
+        assert!(lookup.confirmed_deleted.is_empty());
+        assert_eq!(lookup.unconfirmed.len(), 1);
+        // Omitted field with a changed tag: error, neither deleted nor retryable.
+        let drifted = json!({"records": [{
+            "recordName": "original",
+            "recordChangeTag": "tag-after",
+            "fields": {}
+        }]});
+        let error = parse_cloudkit_delete_state_lookup_response(drifted, &request).unwrap_err();
+        assert!(error.to_string().contains("missing isDeleted"));
+        // A present but malformed field is still an error.
+        let malformed = json!({"records": [{
+            "recordName": "original",
+            "recordChangeTag": "tag-before",
+            "fields": {"isDeleted": {"type": "INT64"}}
+        }]});
+        assert!(parse_cloudkit_delete_state_lookup_response(malformed, &request).is_err());
+        // The modify response still must confirm isDeleted explicitly.
+        let modify_live = json!({"records": [{
+            "recordName": "original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-after",
+            "fields": {}
+        }]});
+        assert!(parse_cloudkit_delete_batch_response(modify_live, &request).is_err());
     }
 
     #[test]

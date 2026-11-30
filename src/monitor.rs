@@ -673,6 +673,13 @@ pub struct MonitorConfig {
     pub continuous_queue: bool,
     #[serde(default = "default_continuous_queue_max_run_seconds")]
     pub continuous_queue_max_run_seconds: u64,
+    /// At scan start, read back records held for review after a possibly
+    /// dispatched delete: move to `deleted` only those iCloud confirms deleted
+    /// (isDeleted with a changed tag) and lists in Recently Deleted for the
+    /// exact zone and owner; release for a bounded retry those that read back
+    /// live and untouched; leave everything else held.
+    #[serde(default)]
+    pub reconcile_held_deletes: bool,
     #[serde(default)]
     pub auto_delete: bool,
     #[serde(default)]
@@ -826,6 +833,7 @@ impl MonitorConfig {
             rolling_lifecycle: false,
             continuous_queue: false,
             continuous_queue_max_run_seconds: default_continuous_queue_max_run_seconds(),
+            reconcile_held_deletes: false,
             auto_delete: false,
             upload_session_path: None,
             delete_session_path: None,
@@ -1486,6 +1494,17 @@ pub fn run_monitor_once(
             started,
             startup_delete_audit_fields(&audit, config.max_lifecycle_per_scan),
         );
+    }
+
+    if config.full_lifecycle && config.auto_delete && config.reconcile_held_deletes {
+        match reconcile_held_deletes(config, &state_store, &mut manifest, started) {
+            Ok(totals) => {
+                if totals.released > 0 {
+                    active_lifecycle_ids = active_lifecycle_asset_ids_for_config(config, &manifest);
+                }
+            }
+            Err(error) => record_monitor_failure(&mut summary, error),
+        }
     }
 
     if config.full_lifecycle && !config.rolling_lifecycle {
@@ -2457,6 +2476,11 @@ fn run_rolling_lifecycle_passes(
                 break;
             }
             summary.conversion_budget_floor = summary.conversions_attempted;
+            // Each pass may admit every delete-ready record again, so a record
+            // that became ready (or was released for retry) after the first
+            // batch of this run is deleted at the next pass boundary instead
+            // of waiting for the next scan. Every delete gate still runs.
+            admitted_delete_asset_ids.clear();
         }
         let before = summary.clone();
         log_monitor_event(
@@ -7709,6 +7733,338 @@ fn reconcile_delete_window<T: CloudKitDeleteTransport + CloudKitOriginalAssetRea
     Ok(result)
 }
 
+static HELD_DELETE_EVALUATED: std::sync::OnceLock<Mutex<BTreeSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn held_delete_evaluated() -> &'static Mutex<BTreeSet<String>> {
+    HELD_DELETE_EVALUATED.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct HeldDeleteReconcileTotals {
+    pub outcomes: Vec<(String, &'static str)>,
+    evaluated: u64,
+    confirmed_deleted: u64,
+    released: u64,
+    still_held: u64,
+    deleted_raw_bytes: u64,
+    bytes_saved: u64,
+}
+
+fn held_delete_candidates(manifest: &Manifest) -> Vec<String> {
+    let evaluated = held_delete_evaluated()
+        .lock()
+        .map(|set| set.clone())
+        .unwrap_or_default();
+    manifest
+        .records()
+        .values()
+        .filter(|record| {
+            record.state == State::NeedsReview
+                && record
+                    .proofs
+                    .contains_key(crate::manifest::HELD_DELETE_REVIEW_PROOF_NAME)
+                && record.proofs.contains_key("original_asset")
+                && record.proofs.contains_key("upload")
+                && record.proofs.contains_key("delete_approval")
+                && !record.proofs.contains_key("delete")
+                && !remote_mutation_blocked(record)
+                && !evaluated.contains(&record.asset_id)
+        })
+        .map(|record| record.asset_id.clone())
+        .collect()
+}
+
+/// Read-only dry run of the held-delete reconcile against a manifest copy.
+pub fn dry_run_held_deletes(
+    manifest: &mut Manifest,
+    session: &CloudKitDeleteSession,
+) -> Result<HeldDeleteReconcileTotals, MonitorError> {
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    reconcile_held_deletes_with_client(
+        None,
+        manifest,
+        current_unix_seconds(),
+        session,
+        &mut client,
+        200,
+        2000,
+    )
+}
+
+fn reconcile_held_deletes(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    started: u64,
+) -> Result<HeldDeleteReconcileTotals, MonitorError> {
+    if held_delete_candidates(manifest).is_empty() {
+        return Ok(HeldDeleteReconcileTotals::default());
+    }
+    let session = load_lane_cloudkit_session(config)?;
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    reconcile_held_deletes_with_client(
+        Some(state_store),
+        manifest,
+        started,
+        &session,
+        &mut client,
+        config.cloudkit_page_size,
+        config.cloudkit_max_pages,
+    )
+}
+
+/// Read back every held delete and act only on an unambiguous answer:
+/// - lookup confirms the delete (isDeleted, changed tag) AND Recently Deleted
+///   lists it for the exact zone and owner -> `deleted`;
+/// - lookup proves it live (not deleted, unchanged tag) AND Recently Deleted
+///   does not list it -> released to `upload_verified` for a bounded retry;
+/// - anything else (lookup error, drifted tag, contradictory answers, spent
+///   retry budget) -> stays held.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_held_deletes_with_client<T>(
+    state_store: Option<&AssetStateStore>,
+    manifest: &mut Manifest,
+    started: u64,
+    session: &CloudKitDeleteSession,
+    client: &mut CloudKitDeleteClient<T>,
+    recently_deleted_page_size: u64,
+    recently_deleted_max_pages: u64,
+) -> Result<HeldDeleteReconcileTotals, MonitorError>
+where
+    T: CloudKitDeleteTransport + CloudKitOriginalAssetReadTransport,
+{
+    let mut totals = HeldDeleteReconcileTotals::default();
+    let mut grouped = BTreeMap::<
+        CloudKitLibraryDestination,
+        Vec<(String, crate::upload::CloudKitDeleteRequest)>,
+    >::new();
+    for asset_id in held_delete_candidates(manifest) {
+        let original =
+            decode_monitor_proof::<OriginalAssetProof>(manifest.get(&asset_id)?, "original_asset")?;
+        let destination = CloudKitLibraryDestination {
+            database_scope: original.database_scope,
+            zone_name: original.zone_name.clone(),
+            owner_record_name: original.owner_record_name.clone(),
+        };
+        grouped.entry(destination).or_default().push((
+            asset_id,
+            crate::upload::CloudKitDeleteRequest {
+                record_name: original.record_name,
+                record_change_tag: original.record_change_tag,
+                database_scope: original.database_scope,
+                zone_name: original.zone_name,
+                owner_record_name: original.owner_record_name,
+            },
+        ));
+    }
+
+    let mut changed_records = Vec::new();
+    let mut still_held: Vec<(String, &'static str)> = Vec::new();
+    let now = current_unix_seconds();
+    for (destination, items) in grouped {
+        let mut destination_session = session.clone();
+        destination_session.database_scope = destination.database_scope;
+        destination_session.zone = destination.clone();
+        // One lookup per record, so a single malformed answer only keeps that
+        // record held.
+        let mut deleted = Vec::new();
+        let mut live = Vec::new();
+        for (asset_id, request) in items {
+            totals.evaluated += 1;
+            let batch = CloudKitDeleteBatchRequest {
+                requests: vec![request.clone()],
+            };
+            match client.lookup_delete_states(&destination_session, &batch) {
+                Ok(lookup)
+                    if lookup.confirmed_deleted.len() == 1 && lookup.unconfirmed.is_empty() =>
+                {
+                    let outcome = lookup
+                        .confirmed_deleted
+                        .into_iter()
+                        .next()
+                        .expect("one outcome");
+                    deleted.push((asset_id, request, outcome));
+                }
+                Ok(lookup)
+                    if lookup.unconfirmed.len() == 1 && lookup.confirmed_deleted.is_empty() =>
+                {
+                    live.push((asset_id, request));
+                }
+                Ok(_) => still_held.push((asset_id, "lookup_unpaired")),
+                Err(error) => {
+                    log_monitor_event(
+                        "held_delete_lookup_failed",
+                        started,
+                        json!({"asset_id": asset_id, "error": error.to_string()}),
+                    );
+                    still_held.push((asset_id, "lookup_error"));
+                }
+            }
+        }
+        if deleted.is_empty() && live.is_empty() {
+            continue;
+        }
+        let recently_request = CloudKitDeleteBatchRequest {
+            requests: deleted
+                .iter()
+                .map(|(_, request, _)| request.clone())
+                .chain(live.iter().map(|(_, request)| request.clone()))
+                .collect(),
+        };
+        let recently = match client.lookup_recently_deleted(
+            &destination_session,
+            &recently_request,
+            0,
+            recently_deleted_page_size,
+            recently_deleted_max_pages,
+        ) {
+            Ok(recently) => recently,
+            Err(error) => {
+                log_monitor_event(
+                    "held_delete_recently_deleted_failed",
+                    started,
+                    json!({"zone_name": destination.zone_name, "error": error.to_string()}),
+                );
+                for (asset_id, _, _) in deleted {
+                    still_held.push((asset_id, "recently_deleted_error"));
+                }
+                for (asset_id, _) in live {
+                    still_held.push((asset_id, "recently_deleted_error"));
+                }
+                continue;
+            }
+        };
+        let recently_by_record = recently
+            .confirmed
+            .into_iter()
+            .map(|proof| (proof.record_name.clone(), proof))
+            .collect::<BTreeMap<_, _>>();
+        for (asset_id, request, outcome) in deleted {
+            let Some(proof) = recently_by_record.get(&request.record_name) else {
+                still_held.push((asset_id, "deleted_but_not_in_recently_deleted"));
+                continue;
+            };
+            let mut staged = manifest.snapshot_record(&asset_id)?;
+            match crate::workflow::record_held_delete_execution(
+                &mut staged,
+                &asset_id,
+                outcome,
+                proof.clone(),
+            ) {
+                Ok(record) => {
+                    let raw = raw_size_bytes(manifest, &asset_id)?;
+                    let heic = heic_size_bytes(manifest, &asset_id)?;
+                    totals.confirmed_deleted += 1;
+                    totals.deleted_raw_bytes += raw;
+                    totals.bytes_saved += raw.saturating_sub(heic);
+                    changed_records.push(record.clone());
+                }
+                Err(error) => {
+                    log_monitor_event(
+                        "held_delete_reconcile_rejected",
+                        started,
+                        json!({"asset_id": asset_id, "error": error.to_string()}),
+                    );
+                    still_held.push((asset_id, "delete_proof_rejected"));
+                }
+            }
+        }
+        for (asset_id, request) in live {
+            if recently_by_record.contains_key(&request.record_name) {
+                still_held.push((asset_id, "live_but_in_recently_deleted"));
+                continue;
+            }
+            let mut staged = manifest.snapshot_record(&asset_id)?;
+            match crate::workflow::release_held_delete_for_retry(
+                &mut staged,
+                &asset_id,
+                &request.record_change_tag,
+                now,
+            ) {
+                Ok(Some(record)) => {
+                    totals.released += 1;
+                    changed_records.push(record.clone());
+                }
+                Ok(None) => still_held.push((asset_id, "release_budget_spent")),
+                Err(error) => {
+                    log_monitor_event(
+                        "held_delete_reconcile_rejected",
+                        started,
+                        json!({"asset_id": asset_id, "error": error.to_string()}),
+                    );
+                    still_held.push((asset_id, "release_rejected"));
+                }
+            }
+        }
+    }
+
+    let Some(state_store) = state_store else {
+        // Dry run: report only, persist nothing, remember nothing.
+        for record in &changed_records {
+            let outcome = if record.state == State::Deleted {
+                "would_mark_deleted"
+            } else {
+                "would_release_for_retry"
+            };
+            totals.outcomes.push((record.asset_id.clone(), outcome));
+        }
+        totals.still_held = still_held.len() as u64;
+        totals.outcomes.extend(still_held);
+        return Ok(totals);
+    };
+    if !changed_records.is_empty() {
+        let elapsed = state_store.persist_records_atomic_trusted(changed_records.iter())?;
+        for record in &changed_records {
+            manifest.upsert_trusted(record.clone());
+        }
+        log_monitor_event(
+            "asset_state_batch_committed",
+            started,
+            json!({
+                "proof_stage": "held_delete_reconciliation",
+                "atomic_batch_records": changed_records.len(),
+                "atomic_batch_commit_wall_time_micros": elapsed.as_micros() as u64,
+            }),
+        );
+    }
+    for record in &changed_records {
+        let outcome = if record.state == State::Deleted {
+            "marked_deleted"
+        } else {
+            "released_for_retry"
+        };
+        totals.outcomes.push((record.asset_id.clone(), outcome));
+    }
+    totals.still_held = still_held.len() as u64;
+    let mut reasons = BTreeMap::<&str, u64>::new();
+    if let Ok(mut evaluated) = held_delete_evaluated().lock() {
+        for (asset_id, reason) in &still_held {
+            evaluated.insert(asset_id.clone());
+            *reasons.entry(reason).or_default() += 1;
+        }
+    }
+    if totals.evaluated > 0 {
+        totals.outcomes.extend(still_held.iter().cloned());
+        log_monitor_event(
+            "held_delete_reconciled",
+            started,
+            json!({
+                "evaluated": totals.evaluated,
+                "confirmed_deleted": totals.confirmed_deleted,
+                "released_for_retry": totals.released,
+                "still_held": totals.still_held,
+                "still_held_reasons": reasons,
+                "deleted_raw_bytes": totals.deleted_raw_bytes,
+                "bytes_saved": totals.bytes_saved,
+            }),
+        );
+    }
+    Ok(totals)
+}
+
 fn hold_delete_review_items(
     state_store: &AssetStateStore,
     manifest: &mut Manifest,
@@ -8527,7 +8883,9 @@ fn auto_approval_block_reason_with(
     if remote_mutation_blocked(record) {
         return Some("operation_hold");
     }
-    if !record.failures.is_empty() {
+    if !record.failures.is_empty()
+        && !crate::workflow::failures_cleared_by_held_delete_release(record)
+    {
         return Some("failure_history");
     }
     let text = |proof: &str, field: &str| {
@@ -20620,6 +20978,391 @@ printf '%s\n' "$workspace" >> '{}'
         assert_eq!(transport.lookup_payloads.len(), 1);
         assert!(transport.modify_payloads.is_empty());
         assert_eq!(manifest.get("asset-a").unwrap().state, State::NeedsReview);
+    }
+
+    struct HeldReconcileTransport {
+        lookup_response: Value,
+        recently_deleted_source: Value,
+        lookups: usize,
+        recently_deleted_queries: usize,
+    }
+
+    impl CloudKitDeleteTransport for HeldReconcileTransport {
+        fn post_records_modify(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            _payload: Value,
+        ) -> Result<Value, UploadError> {
+            panic!("held-delete reconcile must never send records/modify");
+        }
+
+        fn post_records_lookup(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            _payload: Value,
+        ) -> Result<Value, UploadError> {
+            self.lookups += 1;
+            Ok(self.lookup_response.clone())
+        }
+    }
+
+    impl CloudKitOriginalAssetReadTransport for HeldReconcileTransport {
+        fn post_records_query(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            payload: Value,
+        ) -> Result<Value, UploadError> {
+            self.recently_deleted_queries += 1;
+            Ok(recently_deleted_response_from_records(
+                &payload,
+                &self.recently_deleted_source,
+            ))
+        }
+
+        fn download_resource(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            download_url: &url::Url,
+            expected_size_bytes: u64,
+        ) -> Result<crate::upload::CloudKitResourceDownload, UploadError> {
+            no_test_resource_download(download_url, expected_size_bytes)
+        }
+    }
+
+    /// Build a record held for review by the real in-batch hold path
+    /// (approved, lookup unconfirmed, no modify).
+    fn held_delete_fixture(asset_id: &str) -> (tempfile::TempDir, MonitorConfig, Manifest) {
+        let tempdir = tempfile::tempdir().expect("tempdir should be created");
+        let mut config = MonitorConfig::new(
+            tempdir.path().join("download"),
+            tempdir.path().join("manifest.json"),
+            tempdir.path().join("heic"),
+        );
+        fs::create_dir_all(&config.download_root).expect("download root should be created");
+        config.delete_operator = "batch-test".to_string();
+        let mut manifest = Manifest::new();
+        manifest.upsert_trusted(upload_verified_delete_ready_record(
+            asset_id,
+            &config.download_root,
+        ));
+        let _ = prepare_approved(&mut manifest, asset_id).expect("approval should succeed");
+        manifest.save_atomic(&config.manifest_path).unwrap();
+        {
+            let state_store = AssetStateStore::open_writer(
+                &config.manifest_path,
+                "test-writer",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            state_store.load_or_import().unwrap();
+            let mut transport = LookupThenModifyTransport {
+                modify_payloads: Vec::new(),
+                lookup_payloads: Vec::new(),
+                lookup_response: json!({"records": [{
+                    "recordName": format!("CPLAsset-{asset_id}"),
+                    "recordType": "CPLAsset",
+                    "recordChangeTag": format!("tag-{asset_id}"),
+                    "fields": {"isDeleted": {"value": false}}
+                }]}),
+                modify_response: json!({"records": []}),
+            };
+            let mut client = CloudKitDeleteClient::new(&mut transport);
+            let mut summary = MonitorScanSummary {
+                started_unix_seconds: 1,
+                ..MonitorScanSummary::default()
+            };
+            delete_original_assets_with_client(
+                &config,
+                &state_store,
+                &mut manifest,
+                &mut summary,
+                &[asset_id.to_string()],
+                &test_delete_session(),
+                &mut client,
+            )
+            .expect("unconfirmed delete should hold for review");
+            assert!(transport.modify_payloads.is_empty());
+        }
+        let record = manifest.get(asset_id).unwrap();
+        assert_eq!(record.state, State::NeedsReview);
+        assert!(
+            record
+                .proofs
+                .contains_key(crate::manifest::HELD_DELETE_REVIEW_PROOF_NAME)
+        );
+        assert_eq!(
+            held_delete_candidates(&manifest),
+            vec![asset_id.to_string()]
+        );
+        (tempdir, config, manifest)
+    }
+
+    fn run_held_reconcile(
+        manifest: &mut Manifest,
+        transport: &mut HeldReconcileTransport,
+    ) -> HeldDeleteReconcileTotals {
+        let mut client = CloudKitDeleteClient::new(transport);
+        reconcile_held_deletes_with_client(
+            None,
+            manifest,
+            1,
+            &test_delete_session(),
+            &mut client,
+            200,
+            10,
+        )
+        .expect("held reconcile should run")
+    }
+
+    #[test]
+    fn held_delete_live_unchanged_without_is_deleted_is_released_not_deleted() {
+        let (_tempdir, _config, mut manifest) = held_delete_fixture("held-live");
+        let mut transport = HeldReconcileTransport {
+            // Live records come back with no isDeleted field at all.
+            lookup_response: json!({"records": [{
+                "recordName": "CPLAsset-held-live",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "tag-held-live",
+                "fields": {}
+            }]}),
+            recently_deleted_source: json!({"records": []}),
+            lookups: 0,
+            recently_deleted_queries: 0,
+        };
+        let totals = run_held_reconcile(&mut manifest, &mut transport);
+        assert_eq!(totals.released, 1);
+        assert_eq!(totals.confirmed_deleted, 0);
+        assert_eq!(transport.lookups, 1);
+        assert_eq!(transport.recently_deleted_queries, 1);
+        // Dry run (no state store) never mutates the manifest.
+        assert_eq!(manifest.get("held-live").unwrap().state, State::NeedsReview);
+
+        // Applying the same release through the workflow moves it back to
+        // upload_verified without any delete proof, and the dispatch-hold
+        // failure no longer blocks auto-approval.
+        crate::workflow::release_held_delete_for_retry(
+            &mut manifest,
+            "held-live",
+            "tag-held-live",
+            u64::MAX / 2,
+        )
+        .unwrap()
+        .expect("release should be within budget");
+        let record = manifest.get("held-live").unwrap();
+        assert_eq!(record.state, State::UploadVerified);
+        assert!(!record.proofs.contains_key("delete"));
+        assert!(!record.proofs.contains_key("delete_approval"));
+        assert!(
+            !record
+                .proofs
+                .contains_key(crate::manifest::HELD_DELETE_REVIEW_PROOF_NAME)
+        );
+        assert_eq!(crate::workflow::held_delete_release_count(record), 1);
+        assert!(crate::workflow::failures_cleared_by_held_delete_release(
+            record
+        ));
+        assert_ne!(
+            auto_approval_block_reason_with(&manifest, "held-live", false),
+            Some("failure_history")
+        );
+    }
+
+    #[test]
+    fn held_delete_confirmed_in_recently_deleted_is_reconciled_to_deleted() {
+        let (_tempdir, config, mut manifest) = held_delete_fixture("held-gone");
+        let deleted = json!({"records": [{
+            "recordName": "CPLAsset-held-gone",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "deleted-tag-held-gone",
+            "fields": {"isDeleted": {"value": 1}}
+        }]});
+        let mut transport = HeldReconcileTransport {
+            lookup_response: deleted.clone(),
+            recently_deleted_source: deleted,
+            lookups: 0,
+            recently_deleted_queries: 0,
+        };
+        let state_store = AssetStateStore::open_writer(
+            &config.manifest_path,
+            "test-writer",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        state_store.load_or_import().unwrap();
+        let mut client = CloudKitDeleteClient::new(&mut transport);
+        let totals = reconcile_held_deletes_with_client(
+            Some(&state_store),
+            &mut manifest,
+            1,
+            &test_delete_session(),
+            &mut client,
+            200,
+            10,
+        )
+        .expect("held reconcile should run");
+        assert_eq!(totals.confirmed_deleted, 1);
+        assert_eq!(totals.released, 0);
+        assert!(totals.deleted_raw_bytes > 0);
+        let record = manifest.get("held-gone").unwrap();
+        assert_eq!(record.state, State::Deleted);
+        let proof = record.proofs.get("delete").expect("delete proof");
+        assert_eq!(
+            proof
+                .get("confirmed_deleted_change_tag")
+                .and_then(Value::as_str),
+            Some("deleted-tag-held-gone")
+        );
+        assert!(
+            proof
+                .get("recently_deleted_proof")
+                .is_some_and(|value| !value.is_null())
+        );
+        // Persisted: a fresh load sees the record as deleted.
+        let reloaded = state_store.load_or_import().unwrap();
+        assert_eq!(reloaded.get("held-gone").unwrap().state, State::Deleted);
+    }
+
+    #[test]
+    fn held_delete_changed_tag_without_is_deleted_stays_held() {
+        let (_tempdir, _config, mut manifest) = held_delete_fixture("held-august");
+        let mut transport = HeldReconcileTransport {
+            lookup_response: json!({"records": [{
+                "recordName": "CPLAsset-held-august",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "edited-tag-held-august",
+                "fields": {}
+            }]}),
+            recently_deleted_source: json!({"records": []}),
+            lookups: 0,
+            recently_deleted_queries: 0,
+        };
+        let totals = run_held_reconcile(&mut manifest, &mut transport);
+        assert_eq!(totals.confirmed_deleted, 0);
+        assert_eq!(totals.released, 0);
+        assert_eq!(totals.still_held, 1);
+        assert_eq!(
+            totals.outcomes,
+            vec![("held-august".to_string(), "lookup_error")]
+        );
+    }
+
+    #[test]
+    fn held_delete_deleted_but_missing_from_recently_deleted_stays_held() {
+        let (_tempdir, _config, mut manifest) = held_delete_fixture("held-norecent");
+        let mut transport = HeldReconcileTransport {
+            lookup_response: json!({"records": [{
+                "recordName": "CPLAsset-held-norecent",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "deleted-tag-held-norecent",
+                "fields": {"isDeleted": {"value": 1}}
+            }]}),
+            recently_deleted_source: json!({"records": []}),
+            lookups: 0,
+            recently_deleted_queries: 0,
+        };
+        let totals = run_held_reconcile(&mut manifest, &mut transport);
+        assert_eq!(totals.confirmed_deleted, 0);
+        assert_eq!(
+            totals.outcomes,
+            vec![(
+                "held-norecent".to_string(),
+                "deleted_but_not_in_recently_deleted"
+            )]
+        );
+    }
+
+    #[test]
+    fn held_delete_live_but_listed_in_recently_deleted_stays_held() {
+        let (_tempdir, _config, mut manifest) = held_delete_fixture("held-odd");
+        let mut transport = HeldReconcileTransport {
+            lookup_response: json!({"records": [{
+                "recordName": "CPLAsset-held-odd",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "tag-held-odd",
+                "fields": {}
+            }]}),
+            recently_deleted_source: json!({"records": [{
+                "recordName": "CPLAsset-held-odd",
+                "recordChangeTag": "tag-held-odd"
+            }]}),
+            lookups: 0,
+            recently_deleted_queries: 0,
+        };
+        let totals = run_held_reconcile(&mut manifest, &mut transport);
+        assert_eq!(totals.released, 0);
+        assert_eq!(
+            totals.outcomes,
+            vec![("held-odd".to_string(), "live_but_in_recently_deleted")]
+        );
+    }
+
+    #[test]
+    fn held_delete_release_budget_is_bounded() {
+        let (_tempdir, _config, mut manifest) = held_delete_fixture("held-budget");
+        let mut record = manifest.get("held-budget").unwrap().clone();
+        record.proofs.insert(
+            crate::manifest::HELD_DELETE_RELEASE_PROOF_NAME.to_string(),
+            json!({"release_count": crate::workflow::MAX_HELD_DELETE_RELEASES, "released_at_unix_seconds": 0}),
+        );
+        manifest.upsert_trusted(record);
+        let mut transport = HeldReconcileTransport {
+            lookup_response: json!({"records": [{
+                "recordName": "CPLAsset-held-budget",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "tag-held-budget",
+                "fields": {}
+            }]}),
+            recently_deleted_source: json!({"records": []}),
+            lookups: 0,
+            recently_deleted_queries: 0,
+        };
+        let totals = run_held_reconcile(&mut manifest, &mut transport);
+        assert_eq!(totals.released, 0);
+        assert_eq!(
+            totals.outcomes,
+            vec![("held-budget".to_string(), "release_budget_spent")]
+        );
+    }
+
+    #[test]
+    fn held_delete_release_rejects_changed_tag_and_newer_failures_block_approval() {
+        let (_tempdir, _config, mut manifest) = held_delete_fixture("held-tag");
+        assert!(
+            crate::workflow::release_held_delete_for_retry(
+                &mut manifest,
+                "held-tag",
+                "some-other-tag",
+                10
+            )
+            .is_err()
+        );
+        assert_eq!(manifest.get("held-tag").unwrap().state, State::NeedsReview);
+        // Released "before" the recorded failure: the failure is newer than
+        // the release, so auto-approval stays blocked.
+        crate::workflow::release_held_delete_for_retry(
+            &mut manifest,
+            "held-tag",
+            "tag-held-tag",
+            10,
+        )
+        .unwrap()
+        .unwrap();
+        let record = manifest.get("held-tag").unwrap();
+        assert!(!crate::workflow::failures_cleared_by_held_delete_release(
+            record
+        ));
+        assert_eq!(
+            auto_approval_block_reason_with(&manifest, "held-tag", false),
+            Some("failure_history")
+        );
+    }
+
+    #[test]
+    fn held_delete_reconcile_never_touches_unheld_records() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::new();
+        manifest.upsert_trusted(upload_verified_delete_ready_record("plain", tempdir.path()));
+        assert!(held_delete_candidates(&manifest).is_empty());
     }
 
     #[test]

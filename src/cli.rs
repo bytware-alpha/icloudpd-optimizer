@@ -340,6 +340,11 @@ enum MonitorCommand {
         about = "Read-only: look up originals and Recently Deleted for listed assets"
     )]
     DeleteStateReadback(MonitorDeleteStateReadbackArgs),
+    #[command(
+        name = "held-delete-dry-run",
+        about = "Read-only: what the held-delete reconcile would do, on a manifest copy"
+    )]
+    HeldDeleteDryRun(MonitorHeldDeleteDryRunArgs),
     #[command(about = "Show a simple refreshing monitor TUI")]
     Tui(MonitorTuiArgs),
     #[command(
@@ -558,6 +563,17 @@ struct MonitorDeleteStateReadbackArgs {
     requests: PathBuf,
     #[arg(long, action = clap::ArgAction::SetTrue)]
     recently_deleted: bool,
+}
+
+#[derive(Debug, Args)]
+struct MonitorHeldDeleteDryRunArgs {
+    /// A copy of the lane's exported manifest JSON (never the live file).
+    #[arg(long, value_name = "PATH")]
+    manifest_copy: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    session: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    own_account_session: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1864,6 +1880,7 @@ fn run_monitor<W: Write>(args: MonitorArgs, writer: &mut W) -> Result<(), CliErr
         MonitorCommand::Stats(args) => monitor_stats(args, writer),
         MonitorCommand::Queue(args) => monitor_queue(args, writer),
         MonitorCommand::DeleteStateReadback(args) => monitor_delete_state_readback(args, writer),
+        MonitorCommand::HeldDeleteDryRun(args) => monitor_held_delete_dry_run(args, writer),
         MonitorCommand::Tui(args) => monitor_tui(args, writer),
         MonitorCommand::OriginalAssetsAudit(args) => monitor_original_assets_audit(args, writer),
         MonitorCommand::OriginalAssetsReconcile(args) => {
@@ -8989,6 +9006,22 @@ fn stats_with_verified_metrics(mut stats: MonitorStats, metrics: &VerifiedMetric
     stats.failed_records = metrics.failed_records;
     stats.pending_records = metrics.pending_records;
     stats
+}
+
+fn monitor_held_delete_dry_run<W: Write>(
+    args: MonitorHeldDeleteDryRunArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    let mut manifest =
+        crate::manifest::Manifest::load(&args.manifest_copy).map_err(MonitorError::from)?;
+    let session = load_cloudkit_delete_session(&args.session)?;
+    let totals = crate::monitor::dry_run_held_deletes(&mut manifest, &session)?;
+    serde_json::to_writer_pretty(&mut *writer, &totals)?;
+    writeln!(writer)?;
+    Ok(())
 }
 
 fn monitor_delete_state_readback<W: Write>(

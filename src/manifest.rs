@@ -574,6 +574,85 @@ impl Manifest {
         Ok(record)
     }
 
+    /// A record held for review after a possibly dispatched delete moves to
+    /// `deleted` only through this path, and only with a delete proof that
+    /// the caller built from an independent read-back (see
+    /// `workflow::record_held_delete_execution`).
+    pub(crate) fn reconcile_held_delete(
+        &mut self,
+        asset_id: &str,
+        delete_proof_name: &str,
+        delete_proof: Value,
+    ) -> Result<&AssetRecord, ManifestError> {
+        reject_reserved_internal_proof_name(delete_proof_name)?;
+        reject_reserved_internal_proof(self.get(asset_id)?)?;
+        let record = self.get(asset_id)?;
+        if record.state != State::NeedsReview
+            || !record.proofs.contains_key(HELD_DELETE_REVIEW_PROOF_NAME)
+            || record.proofs.contains_key(delete_proof_name)
+        {
+            return Err(ManifestError::InvalidTransition {
+                asset_id: asset_id.to_string(),
+                from: record.state,
+                to: State::Deleted,
+            });
+        }
+        let updated_at = current_timestamp();
+        let record = self
+            .records
+            .get_mut(asset_id)
+            .ok_or_else(|| ManifestError::UnknownAsset {
+                asset_id: asset_id.to_string(),
+            })?;
+        record.state = State::Deleted;
+        record
+            .proofs
+            .insert(delete_proof_name.to_string(), delete_proof);
+        record.updated_at = updated_at;
+        Ok(record)
+    }
+
+    /// A held delete whose original read back live and untouched returns to
+    /// `upload_verified`, so eligibility and approval are rebuilt from
+    /// scratch. The review proof is kept inside the release proof.
+    pub(crate) fn release_held_delete_for_retry(
+        &mut self,
+        asset_id: &str,
+        mut release_proof: Value,
+    ) -> Result<&AssetRecord, ManifestError> {
+        reject_reserved_internal_proof(self.get(asset_id)?)?;
+        let record = self.get(asset_id)?;
+        if record.state != State::NeedsReview
+            || !record.proofs.contains_key(HELD_DELETE_REVIEW_PROOF_NAME)
+            || record.proofs.contains_key("delete")
+        {
+            return Err(ManifestError::InvalidTransition {
+                asset_id: asset_id.to_string(),
+                from: record.state,
+                to: State::UploadVerified,
+            });
+        }
+        let updated_at = current_timestamp();
+        let record = self
+            .records
+            .get_mut(asset_id)
+            .ok_or_else(|| ManifestError::UnknownAsset {
+                asset_id: asset_id.to_string(),
+            })?;
+        let review = record.proofs.remove(HELD_DELETE_REVIEW_PROOF_NAME);
+        record.proofs.remove("delete_eligibility");
+        record.proofs.remove("delete_approval");
+        if let (Some(review), Value::Object(fields)) = (review, &mut release_proof) {
+            fields.insert("released_review".to_string(), review);
+        }
+        record
+            .proofs
+            .insert(HELD_DELETE_RELEASE_PROOF_NAME.to_string(), release_proof);
+        record.state = State::UploadVerified;
+        record.updated_at = updated_at;
+        Ok(record)
+    }
+
     pub(crate) fn apply_original_asset_resolution_update(
         &mut self,
         asset_id: &str,
@@ -785,6 +864,9 @@ pub(crate) fn record_has_reserved_internal_proof(record: &AssetRecord) -> bool {
         .proofs
         .contains_key(INTERNAL_LEGACY_UPLOAD_MIGRATION_PROOF_NAME)
 }
+
+pub(crate) const HELD_DELETE_REVIEW_PROOF_NAME: &str = "delete_recently_deleted_review";
+pub(crate) const HELD_DELETE_RELEASE_PROOF_NAME: &str = "delete_hold_release";
 
 fn reject_reserved_internal_proof(record: &AssetRecord) -> Result<(), ManifestError> {
     if record_has_reserved_internal_proof(record) {

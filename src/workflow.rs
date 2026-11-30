@@ -2037,6 +2037,134 @@ pub fn record_stage_failure_with_kind<'a>(
         .map_err(WorkflowError::Manifest)
 }
 
+/// Maximum number of times one held delete may be released for a retry
+/// after its original read back live and untouched.
+pub const MAX_HELD_DELETE_RELEASES: u64 = 3;
+
+/// Move a held delete (`needs_review` with a Recently Deleted review proof)
+/// to `deleted`. The caller must supply both the records/lookup outcome
+/// (isDeleted with a changed tag) and the Recently Deleted proof for the exact
+/// zone and owner; every stored delete-plan proof is revalidated first.
+pub fn record_held_delete_execution<'a>(
+    manifest: &'a mut Manifest,
+    asset_id: &str,
+    outcome: CloudKitDeleteOutcome,
+    recently_deleted_proof: CloudKitRecentlyDeletedProof,
+) -> Result<&'a AssetRecord, WorkflowError> {
+    ensure_remote_mutation_allowed(manifest, asset_id)?;
+    let record = manifest.get(asset_id)?;
+    if record.state != State::NeedsReview
+        || !record
+            .proofs
+            .contains_key(crate::manifest::HELD_DELETE_REVIEW_PROOF_NAME)
+    {
+        return Err(WorkflowError::Manifest(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: record.state,
+            to: State::Deleted,
+        }));
+    }
+    let facts = validate_stored_delete_plan_proofs(manifest, asset_id)?;
+    let destination = CloudKitLibraryDestination {
+        database_scope: facts.original.database_scope,
+        zone_name: facts.original.zone_name.clone(),
+        owner_record_name: facts.original.owner_record_name.clone(),
+    };
+    let proof = delete_execution_proof(
+        &facts.original.record_name,
+        &facts.original.record_change_tag,
+        &destination,
+        &facts.upload.uploaded_heic_asset_id,
+        outcome,
+        Some(recently_deleted_proof),
+    )?;
+    let proof = serde_json::to_value(proof)?;
+    manifest
+        .reconcile_held_delete(asset_id, DELETE_EXECUTION_PROOF, proof)
+        .map_err(WorkflowError::Manifest)
+}
+
+/// Release a held delete for one more attempt after its original read back
+/// live (not deleted) with the unchanged change tag and absent from Recently
+/// Deleted. Returns `None` when the release budget is spent, leaving the
+/// record held. Never records a delete.
+pub fn release_held_delete_for_retry<'a>(
+    manifest: &'a mut Manifest,
+    asset_id: &str,
+    observed_record_change_tag: &str,
+    released_at_unix_seconds: u64,
+) -> Result<Option<&'a AssetRecord>, WorkflowError> {
+    ensure_remote_mutation_allowed(manifest, asset_id)?;
+    let record = manifest.get(asset_id)?;
+    if record.state != State::NeedsReview
+        || !record
+            .proofs
+            .contains_key(crate::manifest::HELD_DELETE_REVIEW_PROOF_NAME)
+    {
+        return Err(WorkflowError::Manifest(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: record.state,
+            to: State::UploadVerified,
+        }));
+    }
+    let original = stored_proof::<OriginalAssetProof>(manifest, asset_id, ORIGINAL_ASSET_PROOF)?;
+    require_matching_str(
+        ORIGINAL_ASSET_PROOF,
+        "record_change_tag",
+        &original.record_change_tag,
+        observed_record_change_tag,
+    )?;
+    let previous = held_delete_release_count(manifest.get(asset_id)?);
+    if previous >= MAX_HELD_DELETE_RELEASES {
+        return Ok(None);
+    }
+    let proof = serde_json::json!({
+        "schema_version": 1,
+        "release_count": previous + 1,
+        "released_at_unix_seconds": released_at_unix_seconds,
+        "record_name": original.record_name,
+        "record_change_tag": original.record_change_tag,
+        "disposition": "live_unchanged_not_in_recently_deleted",
+    });
+    manifest
+        .release_held_delete_for_retry(asset_id, proof)
+        .map(Some)
+        .map_err(WorkflowError::Manifest)
+}
+
+pub fn held_delete_release_count(record: &AssetRecord) -> u64 {
+    record
+        .proofs
+        .get(crate::manifest::HELD_DELETE_RELEASE_PROOF_NAME)
+        .and_then(|proof| proof.get("release_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// True when every failure on the record is a delete-dispatch hold that a
+/// later hold release proved harmless (original live, unchanged, not in
+/// Recently Deleted). Any other failure, or one newer than the release,
+/// keeps the record out of auto-approval.
+pub fn failures_cleared_by_held_delete_release(record: &AssetRecord) -> bool {
+    let Some(released_at) = record
+        .proofs
+        .get(crate::manifest::HELD_DELETE_RELEASE_PROOF_NAME)
+        .and_then(|proof| proof.get("released_at_unix_seconds"))
+        .and_then(Value::as_u64)
+    else {
+        return false;
+    };
+    !record.failures.is_empty()
+        && record.failures.iter().all(|failure| {
+            failure.stage == "delete_recently_deleted"
+                && failure
+                    .recorded_at
+                    .trim_end_matches('Z')
+                    .parse::<f64>()
+                    .is_ok_and(|recorded_at| recorded_at <= released_at as f64)
+        })
+}
+
 /// Terminally hold a remotely-affected delete for operator review.  This is
 /// intentionally separate from retryable stage failures: once a delete may
 /// have been dispatched but the independent Recently Deleted proof is
