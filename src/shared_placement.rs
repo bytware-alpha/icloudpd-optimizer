@@ -9,11 +9,12 @@
 
 use crate::upload::{
     CloudKitDeleteClient, CloudKitDeleteSession, CloudKitLibraryDestination,
-    CloudKitOriginalAssetBatchResolveRequest, CloudKitOriginalAssetResolveDisposition,
-    CloudKitOriginalAssetResolveTarget, CloudKitUploadedHeicAsset, CloudKitUploadedHeicReadClient,
-    CloudKitUploadedHeicResolveRequest, IcloudUploadOutcome, IcloudUploadResponse,
-    ReqwestCloudKitReadTransport, ReqwestPhotosUploadTransport, SharedLibraryMoveOutcome,
-    SharedLibraryMoveRequest, UploadError, UploadSession, UploadTimings, VerifiedUploadSource,
+    CloudKitLocalReplacementCandidate, CloudKitOriginalAssetBatchResolveRequest,
+    CloudKitOriginalAssetResolveDisposition, CloudKitOriginalAssetResolveTarget,
+    CloudKitUploadedHeicAsset, CloudKitUploadedHeicReadClient, CloudKitUploadedHeicResolveRequest,
+    IcloudUploadOutcome, IcloudUploadResponse, ReqwestCloudKitReadTransport,
+    ReqwestPhotosUploadTransport, SharedLibraryMoveOutcome, SharedLibraryMoveRequest, UploadError,
+    UploadSession, UploadTimings, VerifiedUploadSource,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -279,53 +280,6 @@ pub struct LiveSharedPlacementOps<'a> {
     pub target: CloudKitOriginalAssetResolveTarget,
     pub expected_heic_sha256: String,
     pub expected_size_bytes: u64,
-    pub combiner_dir: PathBuf,
-}
-
-/// Batched presence scans over the two sessions a placement holds.
-struct LiveBatchPresenceSearcher<'a> {
-    primary_session: &'a CloudKitDeleteSession,
-    shared_session: &'a CloudKitDeleteSession,
-}
-
-impl crate::shared_search::BatchPresenceSearcher for LiveBatchPresenceSearcher<'_> {
-    fn can_search(&self, zone: &CloudKitLibraryDestination) -> bool {
-        *zone == self.primary_session.zone || *zone == self.shared_session.zone
-    }
-
-    fn search(
-        &mut self,
-        zone: &CloudKitLibraryDestination,
-        targets: &[crate::shared_search::SearchTarget],
-    ) -> Result<std::collections::BTreeMap<String, HeicPresence>, UploadError> {
-        let session = if *zone == self.shared_session.zone {
-            self.shared_session
-        } else {
-            self.primary_session
-        };
-        let outcome = CloudKitDeleteClient::new(ReqwestCloudKitReadTransport::new()?)
-            .resolve_original_assets_batch_outcome(
-                session,
-                &CloudKitOriginalAssetBatchResolveRequest {
-                    targets: targets
-                        .iter()
-                        .map(|target| target.resolve_target())
-                        .collect(),
-                    start_rank: 0,
-                    page_size: RESOLVE_PAGE_SIZE,
-                    max_pages: RESOLVE_MAX_PAGES,
-                },
-            )?;
-        Ok(targets
-            .iter()
-            .map(|target| {
-                (
-                    target.asset_id.clone(),
-                    presence_from_resolution(outcome.resolutions.get(&target.asset_id)),
-                )
-            })
-            .collect())
-    }
 }
 
 impl LiveSharedPlacementOps<'_> {
@@ -343,27 +297,29 @@ impl SharedPlacementOps for LiveSharedPlacementOps<'_> {
         &mut self,
         zone: &CloudKitLibraryDestination,
     ) -> Result<HeicPresence, UploadError> {
-        // Concurrent placements share one paged scan per zone and capture
-        // cluster; every answer still comes from a scan that started after
-        // this call (see `shared_search`).
-        let target = crate::shared_search::SearchTarget::from_resolve_target(
-            &self.target,
-            &self.expected_heic_sha256,
-            self.expected_size_bytes,
-        );
-        let mut searcher = LiveBatchPresenceSearcher {
-            primary_session: &self.primary_session,
-            shared_session: &self.shared_session,
+        let mut target = self.target.clone();
+        target.replacement_candidate = Some(CloudKitLocalReplacementCandidate {
+            sha256: self.expected_heic_sha256.clone(),
+            size_bytes: self.expected_size_bytes,
+        });
+        let session = self.session_for(zone).clone();
+        let request = CloudKitOriginalAssetBatchResolveRequest {
+            targets: vec![target],
+            start_rank: 0,
+            page_size: RESOLVE_PAGE_SIZE,
+            max_pages: RESOLVE_MAX_PAGES,
         };
+        // Read-only: a transient HTTP error (409 and friends) is retried with
+        // backoff; each retry is a fresh scan, so the answer is unchanged.
         let mut sleep = |duration: std::time::Duration| std::thread::sleep(duration);
-        let mut combiner = crate::shared_search::Combiner {
-            dir: self.combiner_dir.clone(),
-            backoff: &crate::shared_search::RETRY_BACKOFF,
-            sleep: &mut sleep,
-            poll_interval: std::time::Duration::from_millis(250),
-            wait_timeout: crate::shared_search::WAIT_TIMEOUT,
-        };
-        combiner.find(&mut searcher, zone, &target)
+        let outcome =
+            crate::read_retry::retry_read(&crate::read_retry::RETRY_BACKOFF, &mut sleep, || {
+                CloudKitDeleteClient::new(ReqwestCloudKitReadTransport::new()?)
+                    .resolve_original_assets_batch_outcome(&session, &request)
+            })?;
+        Ok(presence_from_resolution(
+            outcome.resolutions.get(&self.target.asset_id),
+        ))
     }
 
     fn verify_heic(
@@ -382,7 +338,7 @@ impl SharedPlacementOps for LiveSharedPlacementOps<'_> {
         };
         // Read-only: a transient HTTP error is retried with backoff.
         let mut sleep = |duration: std::time::Duration| std::thread::sleep(duration);
-        crate::shared_search::retry_read(&crate::shared_search::RETRY_BACKOFF, &mut sleep, || {
+        crate::read_retry::retry_read(&crate::read_retry::RETRY_BACKOFF, &mut sleep, || {
             CloudKitUploadedHeicReadClient::new(ReqwestCloudKitReadTransport::new()?)
                 .resolve_uploaded_heic_asset(&session, &request)
         })
@@ -600,7 +556,6 @@ pub fn upload_verified_heic_for_destination(
         target,
         expected_heic_sha256: heic.heic_sha256.clone(),
         expected_size_bytes: heic.size_bytes,
-        combiner_dir: lane.journal_dir.join("search-combiner"),
     };
     let result = place_heic_in_owned_shared_sync(&mut ops, &plan)?;
     append_placement_ledger(&lane.journal_dir, asset_id, &result);
