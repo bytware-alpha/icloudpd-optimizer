@@ -1219,6 +1219,42 @@ impl<T> CloudKitDeleteClient<T> {
 }
 
 impl<T: CloudKitDeleteTransport> CloudKitDeleteClient<T> {
+    /// Read-only: look up each requested original with the same
+    /// `records/lookup` payload the delete reconciliation uses and describe
+    /// the raw response per record without judging it. Owner record names are
+    /// reported only as their relation to the requested owner.
+    pub fn describe_delete_lookup(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        request: &CloudKitDeleteBatchRequest,
+    ) -> Result<Vec<Value>, UploadError> {
+        validate_cloudkit_delete_batch_request(request)?;
+        let destination = cloudkit_delete_batch_destination(request)?;
+        validate_session_destination(session, &destination)?;
+        let record_names: Vec<&str> = request
+            .requests
+            .iter()
+            .map(|request| request.record_name.as_str())
+            .collect();
+        let response = self.transport.post_records_lookup(
+            session,
+            cloudkit_records_lookup_payload(&record_names, &["isDeleted"], &destination),
+        )?;
+        let records = response.get("records").and_then(Value::as_array).ok_or(
+            UploadError::InvalidCloudKitDeleteLookupResponse(
+                "records/lookup response must include records",
+            ),
+        )?;
+        let mut described = Vec::with_capacity(request.requests.len());
+        for item in &request.requests {
+            let record = records.iter().find(|record| {
+                record.get("recordName").and_then(Value::as_str) == Some(item.record_name.as_str())
+            });
+            described.push(describe_delete_lookup_record(record, item));
+        }
+        Ok(described)
+    }
+
     pub fn delete_original(
         &mut self,
         session: &CloudKitDeleteSession,
@@ -3765,10 +3801,88 @@ fn parse_cloudkit_delete_record(
     })
 }
 
+fn describe_owner_relation(observed: Option<&Value>, requested: Option<&str>) -> &'static str {
+    match (observed, requested) {
+        (None, _) => "absent",
+        (Some(value), _) if !value.is_string() => "malformed",
+        (Some(value), Some(requested)) if value.as_str() == Some(requested) => "same_as_request",
+        (Some(value), _) if value.as_str() == Some("_defaultOwner") => "default_owner_placeholder",
+        (Some(value), _) if value.as_str() == Some("__defaultOwner__") => {
+            "default_owner_placeholder"
+        }
+        (Some(_), None) => "present_but_request_has_none",
+        (Some(_), Some(_)) => "different_owner",
+    }
+}
+
+fn describe_delete_lookup_record(record: Option<&Value>, request: &CloudKitDeleteRequest) -> Value {
+    let Some(record) = record else {
+        return json!({"record_name": request.record_name, "present": false});
+    };
+    let zone = record.get("zoneID");
+    let zone_object = zone.and_then(Value::as_object);
+    let is_deleted = record
+        .get("fields")
+        .and_then(|fields| fields.get("isDeleted"))
+        .and_then(|is_deleted| is_deleted.get("value"))
+        .cloned();
+    let change_tag = record.get("recordChangeTag").and_then(Value::as_str);
+    json!({
+        "record_name": request.record_name,
+        "present": true,
+        "server_error_code": record.get("serverErrorCode").cloned(),
+        "record_type": record.get("recordType").cloned(),
+        "zone_id_present": zone.is_some(),
+        "zone_id_keys": zone_object.map(|zone| zone.keys().cloned().collect::<Vec<_>>()),
+        "zone_name_matches": zone_object
+            .and_then(|zone| zone.get("zoneName"))
+            .and_then(Value::as_str)
+            .map(|name| name == request.zone_name),
+        "zone_type": zone_object.and_then(|zone| zone.get("zoneType")).cloned(),
+        "owner_relation": describe_owner_relation(
+            zone_object.and_then(|zone| zone.get("ownerRecordName")),
+            request.owner_record_name.as_deref(),
+        ),
+        "strict_zone_match": cloudkit_delete_record_zone_matches(record, request),
+        "is_deleted": is_deleted,
+        "change_tag_changed": change_tag.map(|tag| tag != request.record_change_tag),
+    })
+}
+
 fn cloudkit_delete_record_zone_matches(record: &Value, request: &CloudKitDeleteRequest) -> bool {
+    delete_response_zone_matches(
+        record,
+        request,
+        OWN_ACCOUNT.get().map(|(_, own_owner)| own_owner.as_str()),
+    )
+}
+
+/// A records/lookup or records/modify response record is in the requested
+/// zone only when its zoneID names exactly that zone and owner.
+///
+/// The private database omits zoneID for records in the account's own zones:
+/// PrimarySync, and (since owned SharedSync zones are addressed through the
+/// private database) the SharedSync zone this account owns. Every such request
+/// names one zone in its payload, so an omitted zoneID is accepted only for
+/// those two cases; any other omission, and any zoneID that names a different
+/// zone or owner, fails.
+fn delete_response_zone_matches(
+    record: &Value,
+    request: &CloudKitDeleteRequest,
+    own_owner_record_name: Option<&str>,
+) -> bool {
     let Some(zone) = record.get("zoneID") else {
-        return request.database_scope == CloudKitDatabaseScope::Private
-            && request.zone_name == PRIMARY_SYNC_ZONE;
+        if request.database_scope != CloudKitDatabaseScope::Private {
+            return false;
+        }
+        if request.zone_name == PRIMARY_SYNC_ZONE {
+            return true;
+        }
+        return request.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+            && matches!(
+                (own_owner_record_name, request.owner_record_name.as_deref()),
+                (Some(own), Some(owner)) if own == owner
+            );
     };
     let Some(zone) = zone.as_object() else {
         return false;
@@ -7363,6 +7477,185 @@ mod tests {
             owner_record_name: Some(own.to_string()),
         })
         .unwrap();
+    }
+
+    fn owned_shared_delete_request(owner: Option<&str>) -> CloudKitDeleteRequest {
+        CloudKitDeleteRequest {
+            record_name: "shared-original".to_string(),
+            record_change_tag: "tag-before".to_string(),
+            database_scope: CloudKitDatabaseScope::Private,
+            zone_name: "SharedSync-OWNTEST-0000".to_string(),
+            owner_record_name: owner.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn delete_response_zone_omitted_only_for_the_accounts_own_private_zones() {
+        let own = "_own-account-test-owner";
+        let no_zone = json!({"recordName": "shared-original"});
+        // Owned SharedSync in private scope: private DB omits zoneID.
+        assert!(delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(Some(own)),
+            Some(own)
+        ));
+        // Not owned by this account, no registered account, or no owner: fail.
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(Some("_someone-else")),
+            Some(own)
+        ));
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(Some(own)),
+            None
+        ));
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(None),
+            Some(own)
+        ));
+        // Shared scope never accepts an omitted zoneID.
+        let mut shared_scope = owned_shared_delete_request(Some(own));
+        shared_scope.database_scope = CloudKitDatabaseScope::Shared;
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &shared_scope,
+            Some(own)
+        ));
+        // Some other private custom zone is never implied.
+        let mut other_zone = owned_shared_delete_request(Some(own));
+        other_zone.zone_name = "CustomZone".to_string();
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &other_zone,
+            Some(own)
+        ));
+        // PrimarySync keeps its existing behaviour.
+        let mut primary = owned_shared_delete_request(None);
+        primary.zone_name = PRIMARY_SYNC_ZONE.to_string();
+        assert!(delete_response_zone_matches(&no_zone, &primary, Some(own)));
+        // A present zoneID must still name exactly the requested zone and owner.
+        let exact =
+            json!({"zoneID": {"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": own}});
+        assert!(delete_response_zone_matches(
+            &exact,
+            &owned_shared_delete_request(Some(own)),
+            Some(own)
+        ));
+        for zone in [
+            json!({"zoneName": "SharedSync-OTHER", "ownerRecordName": own}),
+            json!({"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": "_someone-else"}),
+            json!({"zoneName": "SharedSync-OWNTEST-0000"}),
+            json!({"zoneName": "PrimarySync", "ownerRecordName": own}),
+            json!("SharedSync-OWNTEST-0000"),
+        ] {
+            assert!(!delete_response_zone_matches(
+                &json!({"zoneID": zone}),
+                &owned_shared_delete_request(Some(own)),
+                Some(own)
+            ));
+        }
+    }
+
+    #[test]
+    fn delete_lookup_description_reports_owner_relation_not_owner_names() {
+        let request = owned_shared_delete_request(Some("_own-account-test-owner"));
+        let described = describe_delete_lookup_record(
+            Some(&json!({
+                "recordName": "shared-original",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "tag-after",
+                "zoneID": {"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": "_someone-else"},
+                "fields": {"isDeleted": {"value": 1}}
+            })),
+            &request,
+        );
+        assert_eq!(described["owner_relation"], "different_owner");
+        assert_eq!(described["zone_name_matches"], true);
+        assert_eq!(described["change_tag_changed"], true);
+        assert!(!described.to_string().contains("_someone-else"));
+        assert!(!described.to_string().contains("_own-account-test-owner"));
+        let absent = describe_delete_lookup_record(None, &request);
+        assert_eq!(absent["present"], false);
+    }
+
+    #[test]
+    fn owned_shared_delete_responses_without_zone_id_confirm_only_exact_deletes() {
+        // Same identity as the only other registering test, so the
+        // process-wide registration never conflicts.
+        let own = "_own-account-test-owner";
+        register_own_account(("424242".to_string(), own.to_string())).unwrap();
+        let request = CloudKitDeleteBatchRequest {
+            requests: vec![owned_shared_delete_request(Some(own))],
+        };
+        let deleted = json!({"records": [{
+            "recordName": "shared-original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-after",
+            "fields": {"isDeleted": {"value": 1}}
+        }]});
+        let outcomes = parse_cloudkit_delete_batch_response(deleted.clone(), &request).unwrap();
+        assert_eq!(outcomes[0].record_name, "shared-original");
+        assert_eq!(outcomes[0].record_change_tag, "tag-after");
+        let lookup = parse_cloudkit_delete_state_lookup_response(deleted, &request).unwrap();
+        assert_eq!(lookup.confirmed_deleted.len(), 1);
+        assert!(lookup.unconfirmed.is_empty());
+
+        // Still not deleted, unchanged tag: unconfirmed, never confirmed.
+        let live = json!({"records": [{
+            "recordName": "shared-original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-before",
+            "fields": {"isDeleted": {"value": 0}}
+        }]});
+        let lookup = parse_cloudkit_delete_state_lookup_response(live.clone(), &request).unwrap();
+        assert!(lookup.confirmed_deleted.is_empty());
+        assert_eq!(lookup.unconfirmed.len(), 1);
+        assert!(parse_cloudkit_delete_batch_response(live, &request).is_err());
+
+        // isDeleted 1 with the old tag, or a missing isDeleted, still fails.
+        let same_tag = json!({"records": [{
+            "recordName": "shared-original",
+            "recordChangeTag": "tag-before",
+            "fields": {"isDeleted": {"value": 1}}
+        }]});
+        assert!(parse_cloudkit_delete_state_lookup_response(same_tag, &request).is_err());
+        let missing = json!({"records": [{
+            "recordName": "shared-original",
+            "recordChangeTag": "tag-after",
+            "fields": {}
+        }]});
+        assert!(parse_cloudkit_delete_state_lookup_response(missing.clone(), &request).is_err());
+        assert!(parse_cloudkit_delete_batch_response(missing, &request).is_err());
+
+        // A zoneID naming another zone or owner still fails both parsers.
+        for zone in [
+            json!({"zoneName": "SharedSync-OTHER", "ownerRecordName": own}),
+            json!({"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": "_someone-else"}),
+        ] {
+            let wrong = json!({"records": [{
+                "recordName": "shared-original",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "tag-after",
+                "zoneID": zone,
+                "fields": {"isDeleted": {"value": 1}}
+            }]});
+            assert!(parse_cloudkit_delete_batch_response(wrong.clone(), &request).is_err());
+            assert!(parse_cloudkit_delete_state_lookup_response(wrong, &request).is_err());
+        }
+
+        // A SharedSync zone owned by someone else never accepts an omitted zoneID.
+        let foreign = CloudKitDeleteBatchRequest {
+            requests: vec![owned_shared_delete_request(Some("_someone-else"))],
+        };
+        let deleted = json!({"records": [{
+            "recordName": "shared-original",
+            "recordChangeTag": "tag-after",
+            "fields": {"isDeleted": {"value": 1}}
+        }]});
+        assert!(parse_cloudkit_delete_batch_response(deleted.clone(), &foreign).is_err());
+        assert!(parse_cloudkit_delete_state_lookup_response(deleted, &foreign).is_err());
     }
 
     #[test]

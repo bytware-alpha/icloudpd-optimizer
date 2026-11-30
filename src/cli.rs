@@ -335,6 +335,11 @@ enum MonitorCommand {
     Stats(MonitorStatsArgs),
     #[command(about = "Print the monitor queue and rolling worker plan")]
     Queue(MonitorQueueArgs),
+    #[command(
+        name = "delete-state-readback",
+        about = "Read-only: look up originals and Recently Deleted for listed assets"
+    )]
+    DeleteStateReadback(MonitorDeleteStateReadbackArgs),
     #[command(about = "Show a simple refreshing monitor TUI")]
     Tui(MonitorTuiArgs),
     #[command(
@@ -537,6 +542,32 @@ struct MonitorQueueArgs {
     json: bool,
     #[arg(long, default_value_t = 5)]
     chunks: usize,
+}
+
+#[derive(Debug, Args)]
+struct MonitorDeleteStateReadbackArgs {
+    /// Consolidated account delete session (never printed).
+    #[arg(long, value_name = "PATH")]
+    session: PathBuf,
+    /// PrimarySync session that registers this account as SharedSync owner.
+    #[arg(long, value_name = "PATH")]
+    own_account_session: Option<PathBuf>,
+    /// JSON array of {asset_id, record_name, record_change_tag,
+    /// database_scope, zone_name, owner_record_name}.
+    #[arg(long, value_name = "PATH")]
+    requests: PathBuf,
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    recently_deleted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteStateReadbackItem {
+    asset_id: String,
+    record_name: String,
+    record_change_tag: String,
+    database_scope: CloudKitDatabaseScope,
+    zone_name: String,
+    owner_record_name: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1832,6 +1863,7 @@ fn run_monitor<W: Write>(args: MonitorArgs, writer: &mut W) -> Result<(), CliErr
         MonitorCommand::Run(args) => monitor_run(args, writer),
         MonitorCommand::Stats(args) => monitor_stats(args, writer),
         MonitorCommand::Queue(args) => monitor_queue(args, writer),
+        MonitorCommand::DeleteStateReadback(args) => monitor_delete_state_readback(args, writer),
         MonitorCommand::Tui(args) => monitor_tui(args, writer),
         MonitorCommand::OriginalAssetsAudit(args) => monitor_original_assets_audit(args, writer),
         MonitorCommand::OriginalAssetsReconcile(args) => {
@@ -8957,6 +8989,95 @@ fn stats_with_verified_metrics(mut stats: MonitorStats, metrics: &VerifiedMetric
     stats.failed_records = metrics.failed_records;
     stats.pending_records = metrics.pending_records;
     stats
+}
+
+fn monitor_delete_state_readback<W: Write>(
+    args: MonitorDeleteStateReadbackArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    let items: Vec<DeleteStateReadbackItem> =
+        serde_json::from_reader(fs::File::open(&args.requests)?)?;
+    let session = load_cloudkit_delete_session(&args.session)?;
+    let mut grouped: BTreeMap<CloudKitLibraryDestination, Vec<DeleteStateReadbackItem>> =
+        BTreeMap::new();
+    for item in items {
+        grouped
+            .entry(CloudKitLibraryDestination {
+                database_scope: item.database_scope,
+                zone_name: item.zone_name.clone(),
+                owner_record_name: item.owner_record_name.clone(),
+            })
+            .or_default()
+            .push(item);
+    }
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    for (destination, items) in grouped {
+        let destination_session = session.bound_to(&destination)?;
+        for chunk in items.chunks(100) {
+            let request = CloudKitDeleteBatchRequest {
+                requests: chunk
+                    .iter()
+                    .map(|item| CloudKitDeleteRequest {
+                        record_name: item.record_name.clone(),
+                        record_change_tag: item.record_change_tag.clone(),
+                        database_scope: item.database_scope,
+                        zone_name: item.zone_name.clone(),
+                        owner_record_name: item.owner_record_name.clone(),
+                    })
+                    .collect(),
+            };
+            let described = client.describe_delete_lookup(&destination_session, &request)?;
+            let strict = client
+                .lookup_delete_states(&destination_session, &request)
+                .map(|lookup| {
+                    serde_json::json!({
+                        "confirmed_deleted": lookup.confirmed_deleted.iter().map(|outcome| outcome.record_name.clone()).collect::<Vec<_>>(),
+                        "unconfirmed": lookup.unconfirmed.iter().map(|request| request.record_name.clone()).collect::<Vec<_>>(),
+                    })
+                })
+                .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
+            let recently_deleted = if args.recently_deleted {
+                client
+                    .lookup_recently_deleted(
+                        &destination_session,
+                        &request,
+                        CLI_RECENTLY_DELETED_START_RANK,
+                        CLI_RECENTLY_DELETED_PAGE_SIZE,
+                        CLI_RECENTLY_DELETED_MAX_PAGES,
+                    )
+                    .map(|lookup| {
+                        serde_json::json!({
+                            "confirmed": lookup.confirmed.iter().map(|proof| proof.record_name.clone()).collect::<Vec<_>>(),
+                            "unconfirmed": lookup.unconfirmed.iter().map(|request| request.record_name.clone()).collect::<Vec<_>>(),
+                        })
+                    })
+                    .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}))
+            } else {
+                serde_json::Value::Null
+            };
+            let assets: Vec<serde_json::Value> = chunk
+                .iter()
+                .zip(described)
+                .map(|(item, described)| serde_json::json!({"asset_id": item.asset_id, "lookup": described}))
+                .collect();
+            serde_json::to_writer(
+                &mut *writer,
+                &serde_json::json!({
+                    "zone_name": destination.zone_name,
+                    "database_scope": destination.database_scope,
+                    "assets": assets,
+                    "strict_lookup": strict,
+                    "recently_deleted": recently_deleted,
+                }),
+            )?;
+            writeln!(writer)?;
+        }
+    }
+    Ok(())
 }
 
 fn monitor_queue<W: Write>(args: MonitorQueueArgs, writer: &mut W) -> Result<(), CliError> {
