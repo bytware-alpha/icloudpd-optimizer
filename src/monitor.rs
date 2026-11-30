@@ -763,9 +763,11 @@ pub struct MonitorConfig {
     pub per_photo_delete_max_batch: usize,
     #[serde(default = "default_per_photo_delete_coalesce_millis")]
     pub per_photo_delete_coalesce_millis: u64,
-    /// In-process override of the delete window (not read from JSON).
+    /// In-process only (never read from JSON): skip the manifest.json export
+    /// at the end of a delete call. The per-photo deleter sets it; the SQLite
+    /// state is already committed, and the pass-level export still runs.
     #[serde(skip)]
-    pub delete_window_override: Option<usize>,
+    pub skip_delete_json_export: bool,
     /// Skip new conversions while `heic_output_dir` has less free space.
     #[serde(default)]
     pub min_free_bytes_for_conversion: u64,
@@ -900,7 +902,7 @@ impl MonitorConfig {
             per_photo_delete: false,
             per_photo_delete_max_batch: default_per_photo_delete_max_batch(),
             per_photo_delete_coalesce_millis: default_per_photo_delete_coalesce_millis(),
-            delete_window_override: None,
+            skip_delete_json_export: false,
             min_free_bytes_for_conversion: 0,
             nas_index_path: None,
             nas_index_roots: Vec::new(),
@@ -3849,13 +3851,15 @@ const PER_PHOTO_DELETE_BACKOFF_MAX: Duration = Duration::from_secs(300);
 impl PerPhotoDeleter {
     fn run(mut self) -> Vec<PerPhotoDeleteBatchRecord> {
         let mut history = Vec::new();
+        // Requests stay within the lane's own delete window (jobs; 1 on the
+        // shared lane) so every item still meets the 30 s live-RAW freshness
+        // rule; the batch cap only bounds how many photos one call handles.
         let mut window_config = self.config.clone();
-        window_config.delete_window_override = Some(
-            self.config
-                .per_photo_delete_max_batch
-                .clamp(1, PER_PHOTO_DELETE_MAX_BATCH_LIMIT),
-        );
-        let max_batch = window_config.delete_window_override.unwrap_or(1);
+        window_config.skip_delete_json_export = true;
+        let max_batch = self
+            .config
+            .per_photo_delete_max_batch
+            .clamp(1, PER_PHOTO_DELETE_MAX_BATCH_LIMIT);
         let coalesce = Duration::from_millis(self.config.per_photo_delete_coalesce_millis);
         let mut backoff_until: Option<Instant> = None;
         let mut next_backoff = PER_PHOTO_DELETE_BACKOFF_START;
@@ -7936,9 +7940,11 @@ where
         }
     }
 
-    let (export_result, export_elapsed) = measure_delete_phase(|| state_store.export_json());
-    export_result?;
-    timings.final_json_export_wall_time_millis = export_elapsed.as_millis() as u64;
+    if !config.skip_delete_json_export {
+        let (export_result, export_elapsed) = measure_delete_phase(|| state_store.export_json());
+        export_result?;
+        timings.final_json_export_wall_time_millis = export_elapsed.as_millis() as u64;
+    }
     summary.originals_deleted = summary.originals_deleted.saturating_add(recorded);
     summary.deleted_raw_bytes = summary.deleted_raw_bytes.saturating_add(deleted_raw_bytes);
     summary.bytes_saved = summary.bytes_saved.saturating_add(bytes_saved);
@@ -7985,8 +7991,7 @@ const PER_PHOTO_DELETE_MAX_BATCH_LIMIT: usize = 10;
 
 fn delete_submission_window_size(config: &MonitorConfig, queued_assets: usize) -> usize {
     config
-        .delete_window_override
-        .unwrap_or(config.jobs)
+        .jobs
         .clamp(1, CLOUDKIT_RECORDS_MODIFY_MAX_OPERATIONS)
         .min(queued_assets)
 }
@@ -23842,7 +23847,7 @@ printf '%s\n' "$workspace" >> '{}'
         }
     }
 
-    type DeleteCalls = Arc<Mutex<Vec<(Vec<String>, Option<usize>)>>>;
+    type DeleteCalls = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
 
     /// A fake delete that marks every requested asset Deleted except `hold`.
     fn spawn_fake_deleter(
@@ -23865,7 +23870,7 @@ printf '%s\n' "$workspace" >> '{}'
             delete: Box::new(move |config, _store, manifest, summary, asset_ids| {
                 seen.lock()
                     .unwrap()
-                    .push((asset_ids.to_vec(), config.delete_window_override));
+                    .push((asset_ids.to_vec(), config.skip_delete_json_export));
                 for asset_id in asset_ids {
                     if hold.contains(&asset_id.as_str()) {
                         continue;
@@ -23902,7 +23907,7 @@ printf '%s\n' "$workspace" >> '{}'
         assert!(
             calls
                 .iter()
-                .all(|(batch, window)| batch.len() <= 10 && *window == Some(10))
+                .all(|(batch, skip_export)| batch.len() <= 10 && *skip_export)
         );
         assert_eq!(
             calls.iter().map(|(batch, _)| batch.len()).sum::<usize>(),
@@ -23982,6 +23987,21 @@ printf '%s\n' "$workspace" >> '{}'
         drop(sender);
         handle.join().unwrap();
         assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn per_photo_requests_keep_the_lane_delete_window() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut config = MonitorConfig::new(
+            tempdir.path().join("download"),
+            tempdir.path().join("manifest.json"),
+            tempdir.path().join("heic"),
+        );
+        config.jobs = 1;
+        config.skip_delete_json_export = true;
+        assert_eq!(delete_submission_window_size(&config, 10), 1);
+        config.jobs = 10;
+        assert_eq!(delete_submission_window_size(&config, 3), 3);
     }
 
     #[test]
