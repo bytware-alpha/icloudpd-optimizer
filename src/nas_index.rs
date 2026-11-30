@@ -696,7 +696,7 @@ mod tests {
         }
         for i in 0..40 {
             write(
-                &nas.path().join(format!("operator/Other/file-{i}.bin")),
+                &nas.path().join(format!("Archive/Other/file-{i}.bin")),
                 format!("other-{i}").as_bytes(),
             );
         }

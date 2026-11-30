@@ -77,7 +77,7 @@ class DashboardSnapshotTests(unittest.TestCase):
             root = Path(directory)
             audit = self.write_json(root, "deleted-nas-audit.json", {
                 "schema_version": 1, "status": "complete_with_issues",
-                "verifier_host": "laptop", "nas_source": "//zeus._smb._nas.example.test/home",
+                "verifier_host": "laptop", "nas_source": "//nas.example.test/photos",
                 "manifests": [], "records": [],
                 "progress": {"total": 5, "completed": 5, "verified": 3, "issues": 2},
                 "counts": {"deleted": 4, "delete_review": 1, "verified": 3, "issues": 2},
@@ -105,7 +105,7 @@ class DashboardSnapshotTests(unittest.TestCase):
             root = Path(directory)
             audit = self.write_json(root, "deleted-nas-audit.json", {
                 "schema_version": 1, "status": "complete_with_issues",
-                "verifier_host": "laptop", "nas_source": "//zeus._smb._nas.example.test/home",
+                "verifier_host": "laptop", "nas_source": "//nas.example.test/photos",
                 "progress": {
                     "total": 3, "completed": 3, "verified": 1,
                     "bytes_hashed": 2048, "elapsed_seconds": 4,
@@ -136,7 +136,7 @@ class DashboardSnapshotTests(unittest.TestCase):
             self.assertEqual(result["unverified_delete_review"]["count"], 0)
             self.assertEqual(result["unverified_total"]["count"], 2)
             self.assertEqual(result["verification_source"]["verifier_host"], "laptop")
-            self.assertEqual(result["verification_source"]["nas_source"], "//zeus._smb._nas.example.test/home")
+            self.assertEqual(result["verification_source"]["nas_source"], "//nas.example.test/photos")
             self.assertEqual([row["filename"] for row in result["issue_examples"]], ["missing.heic", "hash.heic"])
             self.assertNotIn("/private", json.dumps(result))
             self.assertIn("asset-missing", json.dumps(result))
@@ -172,6 +172,12 @@ class DashboardSnapshotTests(unittest.TestCase):
             dashboard._timestamp("1787299139.353615000Z"),
             1787299139.353615,
         )
+
+    def test_unconfigured_container_inspection_does_not_invoke_docker(self):
+        with mock.patch.object(dashboard.subprocess, "run") as run:
+            health = dashboard._container_health()
+        run.assert_not_called()
+        self.assertEqual(health["status"], "unknown")
 
     def test_container_health_reports_exited_state_without_restart(self):
         with mock.patch.object(

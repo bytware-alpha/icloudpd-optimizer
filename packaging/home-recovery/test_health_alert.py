@@ -85,6 +85,16 @@ class HealthAlertTests(unittest.TestCase):
         self.assertIn("container_exited", {item["id"] for item in issues})
         self.assertEqual(observations["container"]["container_state"], "exited")
 
+    def test_unconfigured_container_inspection_does_not_invoke_docker(self):
+        self.args.docker_bin = None
+        self.args.docker_context = None
+        self.args.container_label = None
+        with mock.patch.object(HEALTH.subprocess, "run") as run:
+            observation, issue = HEALTH._container_observation(self.args)
+        run.assert_not_called()
+        self.assertEqual(observation["container_state"], "unconfigured")
+        self.assertIsNone(issue)
+
     def test_docker_inspection_uses_only_read_only_inspect_command(self):
         class Result:
             returncode = 0

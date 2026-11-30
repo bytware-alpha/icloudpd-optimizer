@@ -25,9 +25,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 
-APPLE_ID = "account@example.test"
-DEFAULT_COOKIE_DIRECTORY = nas.example.test() / "icloudpd-optimizer" / "cloudkit-auth-v1.32.3"
-DEFAULT_SESSION_DIRECTORY = nas.example.test() / "icloudpd-optimizer" / "service" / "private-runtime"
+DEFAULT_SESSION_DIRECTORY = Path.home() / "icloudpd-optimizer" / "service" / "private-runtime"
 UPLOAD_FILE = "upload-session-production.json"
 DELETE_PRODUCTION_FILE = "delete-session-production.json"
 SESSION_FILES = (UPLOAD_FILE, DELETE_PRODUCTION_FILE)
@@ -342,8 +340,8 @@ def run(args: argparse.Namespace, service_factory: Callable[..., Any] | None = N
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apple-id", default=APPLE_ID)
-    parser.add_argument("--cookie-directory", type=Path, default=DEFAULT_COOKIE_DIRECTORY)
+    parser.add_argument("--apple-id", required=True)
+    parser.add_argument("--cookie-directory", type=Path, required=True)
     parser.add_argument("--session-dir", type=Path, default=DEFAULT_SESSION_DIRECTORY)
     return parser.parse_args(argv)
 

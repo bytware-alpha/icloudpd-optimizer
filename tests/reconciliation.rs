@@ -1189,23 +1189,22 @@ fn reconciliation_terminal_states_freeze_source_age_proofs() {
     }
 }
 
-/// Real shape of a production record (IMG_0001.DNG, raw-0000000000000000)
-/// whose `no_date_candidate` resolution proof was recorded when the minimum
-/// source age was one day. Today's 30-day minimum makes its provenance stale.
-/// The owner record name is a placeholder.
+/// Synthetic legacy record whose `no_date_candidate` resolution proof was
+/// recorded when the minimum source age was one day. The current 30-day
+/// minimum makes its provenance stale.
 fn legacy_one_day_no_date_candidate_record() -> AssetRecord {
     serde_json::from_value(json!({
-        "asset_id": "raw-0000000000000000",
-        "raw_path": "/Volumes/Archive/Photos/iCloud/PrimarySync/IMG_0001.DNG",
+        "asset_id": "legacy-no-date-candidate",
+        "raw_path": "/Volumes/test-share/Photos/iCloud/PrimarySync/IMG_0001.DNG",
         "state": "no_action",
         "proofs": {
             "nas": {
-                "age_seconds": 92_357_979u64,
-                "canonical_path": "/Volumes/Archive/Photos/iCloud/PrimarySync/IMG_0001.DNG",
-                "modified_unix_seconds": 1_693_966_820u64,
+                "age_seconds": 100_000_000u64,
+                "canonical_path": "/Volumes/test-share/Photos/iCloud/PrimarySync/IMG_0001.DNG",
+                "modified_unix_seconds": 1_700_000_000u64,
                 "relative_path": "PrimarySync/IMG_0001.DNG",
-                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
-                "size_bytes": 18_513_261u64
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "size_bytes": 10_000_000u64
             },
             "original_asset_resolution": {
                 "destination": {
@@ -1217,7 +1216,7 @@ fn legacy_one_day_no_date_candidate_record() -> AssetRecord {
                 "inventory": {
                     "records_scanned": 1,
                     "resolver_version": "cloudkit-original-asset-reconcile-v1",
-                    "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 },
                 "observations": {
                     "ambiguity_evidence": 0,
@@ -1228,24 +1227,24 @@ fn legacy_one_day_no_date_candidate_record() -> AssetRecord {
                     "raw_size_matches": 0,
                     "replacement_resource_matches": 0
                 },
-                "observed_at_unix_seconds": 1_786_325_066u64,
+                "observed_at_unix_seconds": 1_800_000_001u64,
                 "schema_version": 2,
                 "source": {
                     "capture_tolerance_seconds": 2,
                     "filename": "IMG_0001.DNG",
-                    "nas_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
-                    "nas_size_bytes": 18_513_261u64,
-                    "source_captured_unix_seconds": 1_693_966_820u64
+                    "nas_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "nas_size_bytes": 10_000_000u64,
+                    "source_captured_unix_seconds": 1_700_000_000u64
                 }
             },
             "source_age": {
                 "min_age_seconds": 86_400u64,
-                "source_captured_unix_seconds": 1_693_966_820u64,
-                "verified_at_unix_seconds": 1_786_324_799u64
+                "source_captured_unix_seconds": 1_700_000_000u64,
+                "verified_at_unix_seconds": 1_800_000_000u64
             }
         },
         "failures": [],
-        "updated_at": "1786325066.542744000Z"
+        "updated_at": "1800000001.000000000Z"
     }))
     .unwrap()
 }
@@ -1261,7 +1260,7 @@ fn legacy_resolution_proof_on_unrelated_record_does_not_abort_the_batch() {
         .apply_original_asset_resolution_batch(batch("target", exact_original_resolution()))
         .unwrap();
 
-    assert_eq!(manifest.get("raw-0000000000000000").unwrap(), &legacy);
+    assert_eq!(manifest.get("legacy-no-date-candidate").unwrap(), &legacy);
     let target = manifest.get("target").unwrap();
     assert!(target.proofs.contains_key("original_asset"));
     assert!(!target.proofs.contains_key("delete_eligibility"));
@@ -1272,7 +1271,7 @@ fn legacy_resolution_proof_never_grants_delete_eligibility() {
     let mut manifest = Manifest::new();
     manifest.upsert(legacy_one_day_no_date_candidate_record());
     let before = manifest.clone();
-    assert!(mark_delete_eligible(&mut manifest, "raw-0000000000000000").is_err());
+    assert!(mark_delete_eligible(&mut manifest, "legacy-no-date-candidate").is_err());
     assert_eq!(manifest, before);
 }
 

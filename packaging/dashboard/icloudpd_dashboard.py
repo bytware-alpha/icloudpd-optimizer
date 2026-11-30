@@ -23,13 +23,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-DEFAULT_HOME = nas.example.test()
+DEFAULT_HOME = Path.home()
 DEFAULT_PRIMARY_CONFIG = DEFAULT_HOME / "icloudpd-optimizer" / "service" / "monitor.json"
 DEFAULT_SHARED_CONFIG = DEFAULT_HOME / "icloudpd-optimizer" / "service" / "monitor-shared.json"
 DEFAULT_AUDIT = DEFAULT_HOME / "icloudpd-optimizer" / "service" / "recovery" / "deleted-nas-audit.json"
 DEFAULT_DAYS_REMAINING = DEFAULT_HOME / "icloudpd" / "DAYS_REMAINING"
-DEFAULT_DOCKER_BIN = "/usr/local/bin/docker"
-DEFAULT_DOCKER_CONTEXT = "desktop-linux"
 DEFAULT_CONTAINER_NAME = "icloudpd"
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 8787
@@ -416,10 +414,16 @@ def _docker_container_observation(
 
 
 def _container_health(
-    docker_bin: str = DEFAULT_DOCKER_BIN,
-    docker_context: str = DEFAULT_DOCKER_CONTEXT,
+    docker_bin: str | None = None,
+    docker_context: str | None = None,
     container_name: str = DEFAULT_CONTAINER_NAME,
 ) -> dict[str, Any]:
+    if not docker_bin or not docker_context:
+        return {
+            "status": "unknown",
+            "label": "Container inspection unconfigured",
+            "detail": "Set the Docker binary and context to enable read-only inspection",
+        }
     observation = _docker_container_observation(docker_bin, docker_context, container_name)
     state = observation.get("state")
     health = observation.get("health")
@@ -1056,8 +1060,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--shared-config", default=str(DEFAULT_SHARED_CONFIG))
     parser.add_argument("--audit", default=str(DEFAULT_AUDIT))
     parser.add_argument("--days-remaining", default=str(DEFAULT_DAYS_REMAINING))
-    parser.add_argument("--docker-bin", default=DEFAULT_DOCKER_BIN)
-    parser.add_argument("--docker-context", default=DEFAULT_DOCKER_CONTEXT)
+    parser.add_argument("--docker-bin", help="Docker binary for optional inspect-only diagnostics")
+    parser.add_argument("--docker-context", help="Docker context for optional inspect-only diagnostics")
     parser.add_argument("--container-name", default=DEFAULT_CONTAINER_NAME)
     parser.add_argument("--monitor-label", default="com.icloudpd-optimizer.monitor")
     parser.add_argument("--shared-monitor-label", default="com.icloudpd-optimizer.monitor.shared")

@@ -24,7 +24,7 @@ from typing import Any, Iterable
 
 
 SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
-DEFAULT_SERVICE = nas.example.test() / "icloudpd-optimizer" / "service"
+DEFAULT_SERVICE = Path.home() / "icloudpd-optimizer" / "service"
 DEFAULT_CONFIGS = (
     ("main", DEFAULT_SERVICE / "monitor.json"),
     ("shared", DEFAULT_SERVICE / "monitor-shared.json"),
@@ -411,7 +411,7 @@ def run(args: argparse.Namespace) -> int:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--nas-root", default="/Volumes/Archive")
+    parser.add_argument("--nas-root", required=True)
     parser.add_argument("--output", default=str(DEFAULT_SERVICE / "recovery" / "deleted-nas-audit.json"))
     parser.add_argument("--lock", default=str(DEFAULT_SERVICE / "recovery" / "deleted-nas-audit.lock"))
     parser.add_argument("--force", action="store_true", help="re-run even when a completed receipt exists")

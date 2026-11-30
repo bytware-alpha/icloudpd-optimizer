@@ -2211,7 +2211,7 @@ fn keychain_credential_without_interaction(
 }
 
 fn deterministic_connection_endpoint(service: &str) -> Result<(String, u16), SmbNoReplaceError> {
-    let suffix = "._smb._nas.example.test";
+    let suffix = "._smb._tcp.local";
     let instance = service
         .strip_suffix(suffix)
         .filter(|value| !value.is_empty())
@@ -2338,21 +2338,21 @@ mod tests {
     fn mount_recovery_authority_is_owner_only_hash_bound_and_canonical() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("url");
-        let url = "smb://user@home._smb._nas.example.test/home";
+        let url = "smb://user@home._smb._tcp.local/home";
         fs::write(&path, format!("{url}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let expected = sha256_bytes(url.as_bytes());
         let authority = read_mount_recovery_authority(&path, &expected).unwrap();
         assert_eq!(authority.url, url);
-        assert_eq!(authority.service_name, "home._smb._nas.example.test");
+        assert_eq!(authority.service_name, "home._smb._tcp.local");
         assert_eq!(authority.account, "user");
         assert_eq!(authority.share, "home");
 
-        fs::write(&path, "smb://user:secret@home._smb._nas.example.test/home\n").unwrap();
+        fs::write(&path, "smb://user:secret@home._smb._tcp.local/home\n").unwrap();
         assert!(matches!(
             read_mount_recovery_authority(
                 &path,
-                &sha256_bytes(b"smb://user:secret@home._smb._nas.example.test/home")
+                &sha256_bytes(b"smb://user:secret@home._smb._tcp.local/home")
             ),
             Err(SmbNoReplaceError::MountRecoveryInput)
         ));
@@ -2362,17 +2362,17 @@ mod tests {
     fn sealed_authority_builds_only_a_lexical_unmounted_credential_binding() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("url");
-        let url = "smb://user@home._smb._nas.example.test/home";
+        let url = "smb://user@home._smb._tcp.local/home";
         fs::write(&path, url).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let binding = credential_binding_from_sealed_authority(
-            Path::new("/Volumes/Archive"),
+            Path::new("/Volumes/home"),
             &path,
             &sha256_bytes(url.as_bytes()),
         )
         .unwrap();
-        assert_eq!(binding.mount_root, Path::new("/Volumes/Archive"));
-        assert_eq!(binding.service_name, "home._smb._nas.example.test");
+        assert_eq!(binding.mount_root, Path::new("/Volumes/home"));
+        assert_eq!(binding.service_name, "home._smb._tcp.local");
         assert_eq!(binding.account, "user");
         assert_eq!(binding.share, "home");
         assert_eq!(binding.port, 445);
@@ -2400,10 +2400,10 @@ mod tests {
             Err(SmbNoReplaceError::PathBinding)
         ));
         assert!(matches!(
-            validate_absolute_lexical_path(Path::new("/Volumes/Archive/../other")),
+            validate_absolute_lexical_path(Path::new("/Volumes/home/../other")),
             Err(SmbNoReplaceError::PathBinding)
         ));
-        assert!(validate_absolute_lexical_path(Path::new("/Volumes/Archive/file")).is_ok());
+        assert!(validate_absolute_lexical_path(Path::new("/Volumes/home/file")).is_ok());
     }
 
     fn create_cleanup_test_directory(mount_root: &Path, names: &[&str]) -> PathBuf {
@@ -2634,8 +2634,8 @@ mod tests {
     fn binding_proof_redacts_all_raw_identifiers() {
         let binding = SmbMountBinding {
             mount_root: PathBuf::from("/Volumes/private-share"),
-            mount_from: "//secret-user@host._smb._nas.example.test/secret-share".to_owned(),
-            service_name: "host._smb._nas.example.test".to_owned(),
+            mount_from: "//secret-user@host._smb._tcp.local/secret-share".to_owned(),
+            service_name: "host._smb._tcp.local".to_owned(),
             resolved_host: "host.local.".to_owned(),
             port: 445,
             share: "secret-share".to_owned(),
@@ -2647,7 +2647,7 @@ mod tests {
             "private-share",
             "secret-user",
             "secret-share",
-            "host._smb._nas.example.test",
+            "host._smb._tcp.local",
             "host.local",
         ] {
             assert!(!encoded.contains(secret));
@@ -2660,7 +2660,7 @@ mod tests {
         let first = persistent_reference_sha256(b"persistent-keychain-reference-one").unwrap();
         let second = persistent_reference_sha256(b"persistent-keychain-reference-two").unwrap();
         let reconstructed_query =
-            sha256_bytes(b"internet-password\0host._smb._nas.example.test\0user\0smb");
+            sha256_bytes(b"internet-password\0host._smb._tcp.local\0user\0smb");
         assert_ne!(first, second);
         assert_ne!(first, reconstructed_query);
         assert_ne!(second, reconstructed_query);
@@ -2792,8 +2792,8 @@ mod tests {
     fn binding_proof_rejects_missing_persistent_item_reference() {
         let binding = SmbMountBinding {
             mount_root: PathBuf::from("/Volumes/share"),
-            mount_from: "//user@host._smb._nas.example.test/share".to_owned(),
-            service_name: "host._smb._nas.example.test".to_owned(),
+            mount_from: "//user@host._smb._tcp.local/share".to_owned(),
+            service_name: "host._smb._tcp.local".to_owned(),
             resolved_host: "host.local".to_owned(),
             port: 445,
             share: "share".to_owned(),
@@ -2809,16 +2809,16 @@ mod tests {
     #[test]
     fn parses_only_exact_single_share_mounts() {
         assert_eq!(
-            parse_mount_from("//home@home._smb._nas.example.test/home").unwrap(),
+            parse_mount_from("//home@home._smb._tcp.local/home").unwrap(),
             (
                 "home".to_owned(),
-                "home._smb._nas.example.test".to_owned(),
+                "home._smb._tcp.local".to_owned(),
                 "home".to_owned()
             )
         );
         for invalid in [
             "/home",
-            "//home._smb._nas.example.test/home",
+            "//home._smb._tcp.local/home",
             "//home@host/share/nested",
             "//home@@host/share",
         ] {
@@ -2829,15 +2829,15 @@ mod tests {
     #[test]
     fn service_mount_has_one_deterministic_connection_endpoint() {
         assert_eq!(
-            deterministic_connection_endpoint("zeus._smb._nas.example.test").unwrap(),
-            ("nas.example.test".to_owned(), 445)
+            deterministic_connection_endpoint("test-nas._smb._tcp.local").unwrap(),
+            ("test-nas.local".to_owned(), 445)
         );
         for invalid in [
-            "nas.example.test",
-            "zeus._smb._nas.example.test.",
-            "friendly server._smb._nas.example.test",
-            "-zeus._smb._nas.example.test",
-            "zeus-._smb._nas.example.test",
+            "test-nas.local",
+            "test-nas._smb._tcp.local.",
+            "friendly server._smb._tcp.local",
+            "-test-nas._smb._tcp.local",
+            "test-nas-._smb._tcp.local",
         ] {
             assert!(deterministic_connection_endpoint(invalid).is_err());
         }
@@ -3122,8 +3122,8 @@ mod tests {
     fn relative_share_path_rejects_wrong_mount_and_mount_root() {
         let binding = SmbMountBinding {
             mount_root: PathBuf::from("/Volumes/share"),
-            mount_from: "//user@host._smb._nas.example.test/share".to_owned(),
-            service_name: "host._smb._nas.example.test".to_owned(),
+            mount_from: "//user@host._smb._tcp.local/share".to_owned(),
+            service_name: "host._smb._tcp.local".to_owned(),
             resolved_host: "host.local.".to_owned(),
             port: 445,
             share: "share".to_owned(),
@@ -3152,8 +3152,8 @@ mod tests {
     fn exact_mount_root_discovery_validation_reaches_the_canary_gate() {
         let binding = SmbMountBinding {
             mount_root: PathBuf::from("/Volumes/share"),
-            mount_from: "//user@host._smb._nas.example.test/share".to_owned(),
-            service_name: "host._smb._nas.example.test".to_owned(),
+            mount_from: "//user@host._smb._tcp.local/share".to_owned(),
+            service_name: "host._smb._tcp.local".to_owned(),
             resolved_host: "host.local.".to_owned(),
             port: 445,
             share: "share".to_owned(),
@@ -3163,7 +3163,7 @@ mod tests {
         let exact_stat = mount_statfs(
             "smbfs",
             "/Volumes/share",
-            "//user@host._smb._nas.example.test/share",
+            "//user@host._smb._tcp.local/share",
         );
 
         let discovered = SmbMountBinding::validate_discovered_mount_root_with(
@@ -3181,7 +3181,7 @@ mod tests {
         let wrong_stat = mount_statfs(
             "apfs",
             "/Volumes/share",
-            "//user@host._smb._nas.example.test/share",
+            "//user@host._smb._tcp.local/share",
         );
         assert!(matches!(
             binding.validate_exact_mount_root_with(Path::new("/Volumes/share"), |_| Ok(wrong_stat)),
@@ -3193,8 +3193,8 @@ mod tests {
     fn mixed_apfs_smb_recovery_seam_requires_one_exact_binding() {
         let binding = SmbMountBinding {
             mount_root: PathBuf::from("/Volumes/share"),
-            mount_from: "//user@host._smb._nas.example.test/share".to_owned(),
-            service_name: "host._smb._nas.example.test".to_owned(),
+            mount_from: "//user@host._smb._tcp.local/share".to_owned(),
+            service_name: "host._smb._tcp.local".to_owned(),
             resolved_host: "host.local.".to_owned(),
             port: 445,
             share: "share".to_owned(),

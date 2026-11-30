@@ -21,14 +21,11 @@ from pathlib import Path
 from typing import Any
 
 
-SERVICE = nas.example.test() / "icloudpd-optimizer" / "service"
-DEFAULT_CONFIG = nas.example.test() / "icloudpd" / "icloudpd.conf"
+SERVICE = Path.home() / "icloudpd-optimizer" / "service"
+DEFAULT_CONFIG = Path.home() / "icloudpd" / "icloudpd.conf"
 DEFAULT_STATE = SERVICE / "recovery" / "health-alert-state.json"
 DEFAULT_REPORT = SERVICE / "recovery" / "health-alert.json"
-DEFAULT_MOUNT = Path("/Volumes/Archive")
-DEFAULT_DAYS = nas.example.test() / "icloudpd" / "DAYS_REMAINING"
-DEFAULT_DOCKER_BIN = "/usr/local/bin/docker"
-DEFAULT_DOCKER_CONTEXT = "desktop-linux"
+DEFAULT_DAYS = Path.home() / "icloudpd" / "DAYS_REMAINING"
 DEFAULT_CONTAINER_NAME = "icloudpd"
 DEFAULT_MONITOR_CONFIGS = (
     ("main", SERVICE / "monitor.json"),
@@ -151,7 +148,9 @@ def _docker_container_observation(
 
 
 def _container_observation(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    runtime = _launchd_runtime_observation(args.container_label)
+    runtime = _launchd_runtime_observation(args.container_label) if args.container_label else None
+    if not args.docker_bin or not args.docker_context:
+        return {"runtime": runtime, "docker": {"state": "unconfigured"}, "container_state": "unconfigured"}, None
     docker = _docker_container_observation(args.docker_bin, args.docker_context, args.container_name)
     state_file = args.container_state
     observation = {"runtime": runtime, "docker": docker, "container_state": docker.get("state", "unknown")}
@@ -279,7 +278,7 @@ def _issues(args: argparse.Namespace, previous: dict[str, Any]) -> tuple[list[di
     issues: list[dict[str, Any]] = []
     observations: dict[str, Any] = {}
     if not os.path.ismount(args.mount):
-        issues.append({"id": "mount_missing", "message": "NAS mount /Volumes/Archive is missing"})
+        issues.append({"id": "mount_missing", "message": f"NAS mount {args.mount} is missing"})
 
     container_observation, container_issue = _container_observation(args)
     observations["container"] = container_observation
@@ -407,12 +406,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT)
-    parser.add_argument("--mount", type=Path, default=DEFAULT_MOUNT)
+    parser.add_argument("--mount", type=Path, required=True)
     parser.add_argument("--days", type=Path, default=DEFAULT_DAYS)
-    parser.add_argument("--container-label", default="homebrew.mxcl.colima")
-    parser.add_argument("--container-state", type=Path, default=nas.example.test() / "icloudpd" / "container.state")
-    parser.add_argument("--docker-bin", default=DEFAULT_DOCKER_BIN)
-    parser.add_argument("--docker-context", default=DEFAULT_DOCKER_CONTEXT)
+    parser.add_argument("--container-label", help="optional launchd runtime label")
+    parser.add_argument("--container-state", type=Path, default=Path.home() / "icloudpd" / "container.state")
+    parser.add_argument("--docker-bin", help="Docker binary for optional inspect-only diagnostics")
+    parser.add_argument("--docker-context", help="Docker context for optional inspect-only diagnostics")
     parser.add_argument("--container-name", default=DEFAULT_CONTAINER_NAME)
     parser.add_argument("--cookie-warning-days", type=int, default=3)
     parser.add_argument("--no-progress-seconds", type=int, default=24 * 60 * 60)

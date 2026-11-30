@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Replace placeholders with XML-escaped local configuration values before installing. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.icloudpd-optimizer.health-alert</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__RECOVERY_SCRIPT_DIR__/health_alert.py</string>
+        <string>--mount</string>
+        <string>__NAS_MOUNT__</string>
+        <!-- Drop the option pairs below when container inspection is unconfigured. -->
+        <string>--container-label</string>
+        <string>__CONTAINER_LABEL__</string>
+        <string>--docker-bin</string>
+        <string>__DOCKER_BIN__</string>
+        <string>--docker-context</string>
+        <string>__DOCKER_CONTEXT__</string>
+        <string>--container-name</string>
+        <string>__CONTAINER_NAME__</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>900</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>__RECOVERY_LOG_DIR__/health-alert.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__RECOVERY_LOG_DIR__/health-alert.stderr.log</string>
+</dict>
+</plist>

@@ -99,7 +99,7 @@ class AuditDeletedTests(unittest.TestCase):
             progress_every=1,
             workers=2,
             verifier_host="test",
-            mount_source="//zeus._smb._nas.example.test/home",
+            mount_source="//nas.example.test/photos",
             lock=str(Path(self.tempdir.name) / "parallel.lock"),
             force=True,
         )
@@ -114,7 +114,7 @@ class AuditDeletedTests(unittest.TestCase):
         self.assertGreater(receipt["progress"]["expected_bytes"], 0)
         self.assertEqual(receipt["progress"]["eta_method"], "expected_bytes")
         self.assertEqual(receipt["verifier_host"], "test")
-        self.assertEqual(receipt["nas_source"], "//zeus._smb._nas.example.test/home")
+        self.assertEqual(receipt["nas_source"], "//nas.example.test/photos")
 
 
 if __name__ == "__main__":

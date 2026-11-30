@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-SERVICE = nas.example.test() / "icloudpd-optimizer" / "service"
+SERVICE = Path.home() / "icloudpd-optimizer" / "service"
 DEFAULT_LOGS = (SERVICE / "monitor.stderr.log", SERVICE / "monitor-shared.stderr.log")
 DEFAULT_OUTPUT = SERVICE / "recovery" / "log-rotation.json"
 TAIL_BYTES = 8 * 1024 * 1024
