@@ -20,3 +20,6 @@ every delete is eventually recorded.
 
 `MC.cfg` (3 assets over both lanes, cap 2, 1 retry, 1 crash): 7,508,287 states
 generated, 1,106,688 distinct, depth 46, safety and liveness, no errors.
+`MCLarge.cfg` (4 assets over both lanes, cap 2, 2 retries, 1 crash), safety
+only: 1,792,652,628 states generated, 197,965,202 distinct, depth 64, complete
+search, no errors (TLC, 40 min).
