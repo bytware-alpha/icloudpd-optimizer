@@ -441,8 +441,24 @@ pub(crate) fn prune_local_heic(config: &MonitorConfig, record: &AssetRecord) -> 
         return None;
     }
     fs::remove_file(&path).ok()?;
-    Some(metadata.len())
+    let mut pruned = metadata.len();
+    // The conversion leaves two preview JPEGs beside the HEIC. They are only
+    // inputs to the HEIC checks, which are all recorded before remote readback,
+    // so they go with the working HEIC instead of accumulating on the Mac.
+    for extension in LOCAL_HEIC_PREVIEW_EXTENSIONS {
+        let preview = path.with_extension(extension);
+        if let Ok(preview_metadata) = fs::symlink_metadata(&preview)
+            && preview_metadata.is_file()
+            && preview.starts_with(&output_dir)
+            && fs::remove_file(&preview).is_ok()
+        {
+            pruned = pruned.saturating_add(preview_metadata.len());
+        }
+    }
+    Some(pruned)
 }
+
+const LOCAL_HEIC_PREVIEW_EXTENSIONS: [&str; 2] = ["embedded-preview.jpg", "oriented-preview.jpg"];
 
 fn clear_rolling_network_pause() {
     ROLLING_NETWORK_PAUSED.store(false, Ordering::Relaxed);
@@ -616,6 +632,12 @@ fn default_scan_recursive() -> bool {
     true
 }
 
+const DEFAULT_CONTINUOUS_QUEUE_MAX_RUN_SECONDS: u64 = 3600;
+
+fn default_continuous_queue_max_run_seconds() -> u64 {
+    DEFAULT_CONTINUOUS_QUEUE_MAX_RUN_SECONDS
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MonitorConfig {
     pub schema_version: u64,
@@ -642,6 +664,15 @@ pub struct MonitorConfig {
     pub full_lifecycle: bool,
     #[serde(default)]
     pub rolling_lifecycle: bool,
+    /// Continuous queue: inside one monitor run, keep running lifecycle passes,
+    /// refill free lifecycle slots from newly discovered candidates after every
+    /// pass, and give each pass its own conversion budget instead of one budget
+    /// per scan. The in-flight cap stays `max_lifecycle_per_scan`; every proof
+    /// and delete gate is unchanged.
+    #[serde(default)]
+    pub continuous_queue: bool,
+    #[serde(default = "default_continuous_queue_max_run_seconds")]
+    pub continuous_queue_max_run_seconds: u64,
     #[serde(default)]
     pub auto_delete: bool,
     #[serde(default)]
@@ -793,6 +824,8 @@ impl MonitorConfig {
             conversion_tool_version: None,
             full_lifecycle: false,
             rolling_lifecycle: false,
+            continuous_queue: false,
+            continuous_queue_max_run_seconds: default_continuous_queue_max_run_seconds(),
             auto_delete: false,
             upload_session_path: None,
             delete_session_path: None,
@@ -861,6 +894,11 @@ impl MonitorConfig {
     }
 
     pub fn validate(&self) -> Result<(), MonitorError> {
+        if self.continuous_queue && !self.rolling_lifecycle {
+            return Err(MonitorError::InvalidConfig {
+                message: "continuous_queue requires rolling_lifecycle".to_string(),
+            });
+        }
         if self.nas_index_required_for_delete
             && (self.nas_index_path.is_none() || self.nas_index_roots.is_empty())
         {
@@ -1272,6 +1310,10 @@ impl MonitorStats {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct MonitorScanSummary {
+    /// Continuous queue only: conversions_attempted at the start of the current
+    /// lifecycle pass, so each pass gets a fresh conversion budget.
+    #[serde(skip)]
+    pub conversion_budget_floor: u64,
     pub raw_files_seen: u64,
     pub candidates_verified: u64,
     pub conversions_attempted: u64,
@@ -1470,9 +1512,12 @@ pub fn run_monitor_once(
         active_lifecycle_ids.len(),
         config.max_lifecycle_per_scan,
     );
+    let discovery_context = MonitorDiscoveryContext {
+        download_root: &download_root,
+        sealed_migration_asset_ids: &sealed_migration_asset_ids,
+    };
     if new_work_skip_reason.is_none() {
-        let now = SystemTime::now();
-        let mut pending_capacity = config
+        let pending_capacity = config
             .max_conversions_per_scan
             .saturating_sub(pending_conversion_count(&manifest, config));
         if pending_capacity > 0 {
@@ -1484,65 +1529,14 @@ pub fn run_monitor_once(
                     "scan_recursive": config.scan_recursive,
                 }),
             );
-            visit_raw_paths(&download_root, config.scan_recursive, &mut |raw_path| {
-                if pending_capacity == 0 {
-                    return Ok(VisitDecision::Stop);
-                }
-                summary.raw_files_seen = summary.raw_files_seen.saturating_add(1);
-                let asset_id = monitor_asset_id(&download_root, &raw_path)?;
-                if sealed_migration_asset_ids.contains(&asset_id) {
-                    summary.skipped_known = summary.skipped_known.saturating_add(1);
-                    return Ok(VisitDecision::Continue);
-                }
-                match manifest.records().get(&asset_id).map(|record| record.state) {
-                    Some(State::Converted)
-                    | Some(State::ConversionVerified)
-                    | Some(State::UploadVerified)
-                    | Some(State::DeleteEligible)
-                    | Some(State::DeleteApproved)
-                    | Some(State::Deleted)
-                    | Some(State::Failed)
-                    | Some(State::NoAction)
-                    | Some(State::NeedsReview) => {
-                        summary.skipped_known = summary.skipped_known.saturating_add(1);
-                        return Ok(VisitDecision::Continue);
-                    }
-                    Some(State::NasVerified) => return Ok(VisitDecision::Continue),
-                    Some(State::Discovered) | None => {}
-                }
-
-                match prove_and_record_nas(
-                    &mut manifest,
-                    &asset_id,
-                    &raw_path,
-                    &config.nas_root,
-                    config.min_age_days,
-                    now,
-                ) {
-                    Ok(record) => {
-                        let nas = decode_monitor_proof::<NasRawProof>(record, "nas")?;
-                        record_source_age_proof(
-                            &mut manifest,
-                            &asset_id,
-                            SourceAgeProof {
-                                source_captured_unix_seconds: nas.modified_unix_seconds,
-                                verified_at_unix_seconds: started,
-                                min_age_seconds: config.min_age_days.saturating_mul(24 * 60 * 60),
-                            },
-                        )?;
-                        summary.candidates_verified = summary.candidates_verified.saturating_add(1);
-                        pending_capacity = pending_capacity.saturating_sub(1);
-                    }
-                    Err(error) if workflow_error_is_not_ready(&error) => {
-                        summary.skipped_not_ready = summary.skipped_not_ready.saturating_add(1);
-                    }
-                    Err(error) => {
-                        summary.failures = summary.failures.saturating_add(1);
-                        summary.last_error = Some(error.to_string());
-                    }
-                }
-                Ok(VisitDecision::Continue)
-            })?;
+            discover_monitor_candidates(
+                config,
+                &discovery_context,
+                &mut manifest,
+                &mut summary,
+                started,
+                pending_capacity,
+            )?;
             log_monitor_event(
                 "discovery_finished",
                 started,
@@ -1589,6 +1583,7 @@ pub fn run_monitor_once(
                 &mut manifest,
                 &mut summary,
                 &active_lifecycle_ids,
+                config.continuous_queue.then_some(&discovery_context),
             )?;
         } else {
             resolve_original_assets(
@@ -2333,27 +2328,135 @@ fn lifecycle_stage_sequence(auto_delete: bool) -> Vec<LifecycleStage> {
     stages
 }
 
+struct MonitorDiscoveryContext<'a> {
+    download_root: &'a Path,
+    sealed_migration_asset_ids: &'a BTreeSet<String>,
+}
+
+/// Walk the download root and record NAS proofs for up to `pending_capacity`
+/// new candidates. Returns how many were admitted. Same proofs and age gate as
+/// the scan-start discovery; used again between continuous-queue passes.
+fn discover_monitor_candidates(
+    config: &MonitorConfig,
+    context: &MonitorDiscoveryContext<'_>,
+    manifest: &mut Manifest,
+    summary: &mut MonitorScanSummary,
+    started: u64,
+    mut pending_capacity: usize,
+) -> Result<usize, MonitorError> {
+    let now = SystemTime::now();
+    let before = summary.candidates_verified;
+    visit_raw_paths(
+        context.download_root,
+        config.scan_recursive,
+        &mut |raw_path| {
+            if pending_capacity == 0 {
+                return Ok(VisitDecision::Stop);
+            }
+            summary.raw_files_seen = summary.raw_files_seen.saturating_add(1);
+            let asset_id = monitor_asset_id(context.download_root, &raw_path)?;
+            if context.sealed_migration_asset_ids.contains(&asset_id) {
+                summary.skipped_known = summary.skipped_known.saturating_add(1);
+                return Ok(VisitDecision::Continue);
+            }
+            match manifest.records().get(&asset_id).map(|record| record.state) {
+                Some(State::Converted)
+                | Some(State::ConversionVerified)
+                | Some(State::UploadVerified)
+                | Some(State::DeleteEligible)
+                | Some(State::DeleteApproved)
+                | Some(State::Deleted)
+                | Some(State::Failed)
+                | Some(State::NoAction)
+                | Some(State::NeedsReview) => {
+                    summary.skipped_known = summary.skipped_known.saturating_add(1);
+                    return Ok(VisitDecision::Continue);
+                }
+                Some(State::NasVerified) => return Ok(VisitDecision::Continue),
+                Some(State::Discovered) | None => {}
+            }
+
+            match prove_and_record_nas(
+                manifest,
+                &asset_id,
+                &raw_path,
+                &config.nas_root,
+                config.min_age_days,
+                now,
+            ) {
+                Ok(record) => {
+                    let nas = decode_monitor_proof::<NasRawProof>(record, "nas")?;
+                    record_source_age_proof(
+                        manifest,
+                        &asset_id,
+                        SourceAgeProof {
+                            source_captured_unix_seconds: nas.modified_unix_seconds,
+                            verified_at_unix_seconds: started,
+                            min_age_seconds: config.min_age_days.saturating_mul(24 * 60 * 60),
+                        },
+                    )?;
+                    summary.candidates_verified = summary.candidates_verified.saturating_add(1);
+                    pending_capacity = pending_capacity.saturating_sub(1);
+                }
+                Err(error) if workflow_error_is_not_ready(&error) => {
+                    summary.skipped_not_ready = summary.skipped_not_ready.saturating_add(1);
+                }
+                Err(error) => {
+                    summary.failures = summary.failures.saturating_add(1);
+                    summary.last_error = Some(error.to_string());
+                }
+            }
+            Ok(VisitDecision::Continue)
+        },
+    )?;
+    Ok(usize::try_from(summary.candidates_verified.saturating_sub(before)).unwrap_or(usize::MAX))
+}
+
 fn run_rolling_lifecycle_passes(
     config: &MonitorConfig,
     state_store: &Arc<AssetStateStore>,
     manifest: &mut Manifest,
     summary: &mut MonitorScanSummary,
     initial_active_lifecycle_asset_ids: &[String],
+    continuous_discovery: Option<&MonitorDiscoveryContext<'_>>,
 ) -> Result<(), MonitorError> {
     if initial_active_lifecycle_asset_ids.is_empty() {
         return Ok(());
     }
 
-    let max_passes = config
-        .max_lifecycle_per_scan
-        .saturating_add(config.max_conversions_per_scan)
-        .max(1);
+    let continuous = config.continuous_queue && continuous_discovery.is_some();
+    let max_passes = if continuous {
+        usize::MAX
+    } else {
+        config
+            .max_lifecycle_per_scan
+            .saturating_add(config.max_conversions_per_scan)
+            .max(1)
+    };
+    let run_deadline = summary
+        .started_unix_seconds
+        .saturating_add(config.continuous_queue_max_run_seconds.max(1));
     let mut active_ids = initial_active_lifecycle_asset_ids.to_vec();
     let mut deferred_worker_asset_ids = BTreeSet::new();
     let mut admitted_delete_asset_ids = BTreeSet::new();
     for pass_index in 0..max_passes {
         if active_ids.is_empty() {
             break;
+        }
+        if continuous {
+            if pass_index > 0 && current_unix_seconds() >= run_deadline {
+                log_monitor_event(
+                    "continuous_queue_run_deadline_reached",
+                    summary.started_unix_seconds,
+                    json!({
+                        "pass": pass_index + 1,
+                        "active_lifecycle": active_ids.len(),
+                        "max_run_seconds": config.continuous_queue_max_run_seconds,
+                    }),
+                );
+                break;
+            }
+            summary.conversion_budget_floor = summary.conversions_attempted;
         }
         let before = summary.clone();
         log_monitor_event(
@@ -2375,7 +2478,36 @@ fn run_rolling_lifecycle_passes(
             &mut deferred_worker_asset_ids,
             &mut admitted_delete_asset_ids,
         )?;
-        let refreshed_active_ids = active_lifecycle_asset_ids_for_config(config, manifest);
+        let mut refreshed_active_ids = active_lifecycle_asset_ids_for_config(config, manifest);
+        let mut refilled = 0usize;
+        if let (true, Some(discovery)) = (continuous, continuous_discovery) {
+            let free_slots =
+                continuous_queue_free_slots(config, manifest, refreshed_active_ids.len());
+            if free_slots > 0 {
+                refilled = discover_monitor_candidates(
+                    config,
+                    discovery,
+                    manifest,
+                    summary,
+                    summary.started_unix_seconds,
+                    free_slots,
+                )?;
+                if refilled > 0 {
+                    checkpoint_manifest_state(state_store, manifest)?;
+                    refreshed_active_ids = active_lifecycle_asset_ids_for_config(config, manifest);
+                }
+                log_monitor_event(
+                    "continuous_queue_refilled",
+                    summary.started_unix_seconds,
+                    json!({
+                        "pass": pass_index + 1,
+                        "free_slots": free_slots,
+                        "admitted": refilled,
+                        "next_active_lifecycle": refreshed_active_ids.len(),
+                    }),
+                );
+            }
+        }
         let active_set_changed = refreshed_active_ids != active_ids;
         log_monitor_event(
             "rolling_lifecycle_pass_finished",
@@ -2389,13 +2521,15 @@ fn run_rolling_lifecycle_passes(
                 "remaining_conversion_capacity": remaining_conversion_capacity(config, summary),
             }),
         );
-        if !rolling_lifecycle_should_continue(
-            config,
-            &before,
-            summary,
-            &active_ids,
-            &refreshed_active_ids,
-        ) {
+        if refilled == 0
+            && !rolling_lifecycle_should_continue(
+                config,
+                &before,
+                summary,
+                &active_ids,
+                &refreshed_active_ids,
+            )
+        {
             break;
         }
         if active_set_changed {
@@ -5428,9 +5562,35 @@ fn lock_shared<'a, T>(
 }
 
 fn remaining_conversion_capacity(config: &MonitorConfig, summary: &MonitorScanSummary) -> usize {
+    // Continuous queue: max_conversions_per_scan is a per-pass budget (the
+    // lifecycle window still caps how many photos are in flight).
+    let attempted = if config.continuous_queue {
+        summary
+            .conversions_attempted
+            .saturating_sub(summary.conversion_budget_floor)
+    } else {
+        summary.conversions_attempted
+    };
     config
         .max_conversions_per_scan
-        .saturating_sub(summary.conversions_attempted as usize)
+        .saturating_sub(usize::try_from(attempted).unwrap_or(usize::MAX))
+}
+
+/// Lifecycle slots that can take a newly discovered photo right now: bounded by
+/// the in-flight window and by photos already waiting for conversion.
+fn continuous_queue_free_slots(
+    config: &MonitorConfig,
+    manifest: &Manifest,
+    active_lifecycle: usize,
+) -> usize {
+    config
+        .max_lifecycle_per_scan
+        .saturating_sub(active_lifecycle)
+        .min(
+            config
+                .max_conversions_per_scan
+                .saturating_sub(pending_conversion_count(manifest, config)),
+        )
 }
 
 fn rolling_lifecycle_made_forward_progress(
@@ -22246,12 +22406,23 @@ printf '%s\n' "$workspace" >> '{}'
         config.nas_root = nas.clone();
         let local = heic_dir.join("a.HEIC");
         fs::write(&local, b"12345").unwrap();
+        let embedded = heic_dir.join("a.embedded-preview.jpg");
+        let oriented = heic_dir.join("a.oriented-preview.jpg");
+        fs::write(&embedded, b"123").unwrap();
+        fs::write(&oriented, b"12").unwrap();
+        let unrelated = heic_dir.join("b.embedded-preview.jpg");
+        fs::write(&unrelated, b"1").unwrap();
         let mut record = AssetRecord::new("asset-a", nas.join("a.DNG"));
         record
             .proofs
             .insert("heic".to_string(), json!({"heic_path": local}));
-        assert_eq!(prune_local_heic(&config, &record), Some(5));
+        assert_eq!(prune_local_heic(&config, &record), Some(10));
         assert!(!local.exists());
+        assert!(
+            !embedded.exists() && !oriented.exists(),
+            "its previews go too"
+        );
+        assert!(unrelated.exists(), "another photo's preview stays");
 
         let on_nas = nas.join("a.HEIC");
         fs::write(&on_nas, b"12345").unwrap();
@@ -28413,5 +28584,136 @@ mod per_photo_hold_scheduling_tests {
         handle.join().unwrap();
         drop(second);
         clear_rolling_network_pause();
+    }
+}
+
+#[cfg(test)]
+mod continuous_queue_tests {
+    use super::*;
+    use filetime::{FileTime, set_file_mtime};
+
+    fn continuous_config(root: &Path) -> MonitorConfig {
+        let mut config =
+            MonitorConfig::new(root, root.join("state/manifest.json"), root.join("heic"));
+        config.full_lifecycle = true;
+        config.rolling_lifecycle = true;
+        config.continuous_queue = true;
+        config.max_conversions_per_scan = 2;
+        config.max_lifecycle_per_scan = 3;
+        config.min_age_days = 30;
+        config
+    }
+
+    fn write_raw(dir: &Path, name: &str, mtime: i64) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, name.as_bytes()).unwrap();
+        set_file_mtime(&path, FileTime::from_unix_time(mtime, 0)).unwrap();
+        path
+    }
+
+    #[test]
+    fn continuous_queue_defaults_off_with_one_hour_run_budget() {
+        let config: MonitorConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": MONITOR_CONFIG_SCHEMA_VERSION,
+            "download_root": "/d", "nas_root": "/d", "manifest_path": "/s/m.json",
+            "heic_output_dir": "/h", "stats_path": "/s/stats.json", "min_age_days": 30,
+            "scan_interval_seconds": 60, "jobs": 1, "heic_quality": 90,
+            "max_conversions_per_scan": 25, "conversion_tool_version": null
+        }))
+        .expect("config without continuous fields should still parse");
+        assert!(!config.continuous_queue);
+        assert_eq!(config.continuous_queue_max_run_seconds, 3600);
+    }
+
+    #[test]
+    fn continuous_queue_requires_rolling_lifecycle() {
+        let mut config = MonitorConfig::new("/download", "/manifest.json", "/heic");
+        config.continuous_queue = true;
+        assert!(matches!(
+            config.validate(),
+            Err(MonitorError::InvalidConfig { message })
+                if message == "continuous_queue requires rolling_lifecycle"
+        ));
+    }
+
+    #[test]
+    fn continuous_queue_gives_each_pass_its_own_conversion_budget() {
+        let mut config = MonitorConfig::new("/download", "/manifest.json", "/heic");
+        config.max_conversions_per_scan = 25;
+        let mut summary = MonitorScanSummary {
+            conversions_attempted: 25,
+            ..MonitorScanSummary::default()
+        };
+        assert_eq!(remaining_conversion_capacity(&config, &summary), 0);
+        config.continuous_queue = true;
+        assert_eq!(remaining_conversion_capacity(&config, &summary), 0);
+        summary.conversion_budget_floor = 25;
+        assert_eq!(remaining_conversion_capacity(&config, &summary), 25);
+        summary.conversions_attempted = 40;
+        assert_eq!(remaining_conversion_capacity(&config, &summary), 10);
+    }
+
+    #[test]
+    fn continuous_queue_free_slots_follow_window_and_pending_conversions() {
+        let config = continuous_config(Path::new("/download"));
+        let manifest = Manifest::new();
+        assert_eq!(continuous_queue_free_slots(&config, &manifest, 0), 2);
+        assert_eq!(continuous_queue_free_slots(&config, &manifest, 2), 1);
+        assert_eq!(continuous_queue_free_slots(&config, &manifest, 3), 0);
+        assert_eq!(continuous_queue_free_slots(&config, &manifest, 9), 0);
+    }
+
+    #[test]
+    fn continuous_queue_refill_admits_only_up_to_free_slots_and_keeps_age_gate() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let old = (current_unix_seconds() - 90 * 86_400) as i64;
+        let young = (current_unix_seconds() - 86_400) as i64;
+        write_raw(&root, "A.DNG", old);
+        write_raw(&root, "B.DNG", old);
+        write_raw(&root, "C.DNG", old);
+        write_raw(&root, "Y.DNG", young);
+        let config = continuous_config(&root);
+        let sealed = BTreeSet::new();
+        let context = MonitorDiscoveryContext {
+            download_root: &root,
+            sealed_migration_asset_ids: &sealed,
+        };
+        let mut manifest = Manifest::new();
+        let mut summary = MonitorScanSummary::default();
+        let started = current_unix_seconds();
+
+        let first =
+            discover_monitor_candidates(&config, &context, &mut manifest, &mut summary, started, 1)
+                .unwrap();
+        assert_eq!(first, 1);
+        let second =
+            discover_monitor_candidates(&config, &context, &mut manifest, &mut summary, started, 5)
+                .unwrap();
+        assert_eq!(second, 2, "refill takes the remaining old photos only");
+        let third =
+            discover_monitor_candidates(&config, &context, &mut manifest, &mut summary, started, 5)
+                .unwrap();
+        assert_eq!(third, 0, "already admitted photos are not admitted twice");
+        let verified = manifest
+            .records()
+            .values()
+            .filter(|record| record.state == State::NasVerified)
+            .count();
+        assert_eq!(verified, 3);
+        let young_id = monitor_asset_id(&root, &root.join("Y.DNG")).unwrap();
+        assert!(
+            manifest.records().get(&young_id).map(|r| r.state) != Some(State::NasVerified),
+            "the 30-day gate still holds recent photos"
+        );
+        assert!(summary.skipped_not_ready >= 1);
+        for record in manifest
+            .records()
+            .values()
+            .filter(|r| r.state == State::NasVerified)
+        {
+            assert!(record.proofs.contains_key("nas"));
+            assert!(record.proofs.contains_key("source_age"));
+        }
     }
 }
