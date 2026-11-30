@@ -303,20 +303,16 @@ impl SharedPlacementOps for LiveSharedPlacementOps<'_> {
             size_bytes: self.expected_size_bytes,
         });
         let session = self.session_for(zone).clone();
-        let request = CloudKitOriginalAssetBatchResolveRequest {
-            targets: vec![target],
-            start_rank: 0,
-            page_size: RESOLVE_PAGE_SIZE,
-            max_pages: RESOLVE_MAX_PAGES,
-        };
-        // Read-only: a transient HTTP error (409 and friends) is retried with
-        // backoff; each retry is a fresh scan, so the answer is unchanged.
-        let mut sleep = |duration: std::time::Duration| std::thread::sleep(duration);
-        let outcome =
-            crate::read_retry::retry_read(&crate::read_retry::RETRY_BACKOFF, &mut sleep, || {
-                CloudKitDeleteClient::new(ReqwestCloudKitReadTransport::new()?)
-                    .resolve_original_assets_batch_outcome(&session, &request)
-            })?;
+        let outcome = CloudKitDeleteClient::new(ReqwestCloudKitReadTransport::new()?)
+            .resolve_original_assets_batch_outcome(
+                &session,
+                &CloudKitOriginalAssetBatchResolveRequest {
+                    targets: vec![target],
+                    start_rank: 0,
+                    page_size: RESOLVE_PAGE_SIZE,
+                    max_pages: RESOLVE_MAX_PAGES,
+                },
+            )?;
         Ok(presence_from_resolution(
             outcome.resolutions.get(&self.target.asset_id),
         ))
@@ -328,20 +324,18 @@ impl SharedPlacementOps for LiveSharedPlacementOps<'_> {
         record_name: &str,
     ) -> Result<CloudKitUploadedHeicAsset, UploadError> {
         let session = self.session_for(zone).clone();
-        let request = CloudKitUploadedHeicResolveRequest {
-            uploaded_asset_id: record_name.to_string(),
-            expected_heic_sha256: self.expected_heic_sha256.clone(),
-            expected_size_bytes: self.expected_size_bytes,
-            database_scope: session.zone.database_scope,
-            zone_name: session.zone.zone_name.clone(),
-            owner_record_name: session.zone.owner_record_name.clone(),
-        };
-        // Read-only: a transient HTTP error is retried with backoff.
-        let mut sleep = |duration: std::time::Duration| std::thread::sleep(duration);
-        crate::read_retry::retry_read(&crate::read_retry::RETRY_BACKOFF, &mut sleep, || {
-            CloudKitUploadedHeicReadClient::new(ReqwestCloudKitReadTransport::new()?)
-                .resolve_uploaded_heic_asset(&session, &request)
-        })
+        CloudKitUploadedHeicReadClient::new(ReqwestCloudKitReadTransport::new()?)
+            .resolve_uploaded_heic_asset(
+                &session,
+                &CloudKitUploadedHeicResolveRequest {
+                    uploaded_asset_id: record_name.to_string(),
+                    expected_heic_sha256: self.expected_heic_sha256.clone(),
+                    expected_size_bytes: self.expected_size_bytes,
+                    database_scope: session.zone.database_scope,
+                    zone_name: session.zone.zone_name.clone(),
+                    owner_record_name: session.zone.owner_record_name.clone(),
+                },
+            )
     }
 
     fn upload_to_primary(&mut self) -> Result<IcloudUploadOutcome, UploadError> {

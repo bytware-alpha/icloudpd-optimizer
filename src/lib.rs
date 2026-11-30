@@ -15,7 +15,6 @@ pub mod monitor;
 pub mod nas_index;
 pub mod operation_hold;
 pub mod proof;
-pub mod read_retry;
 pub mod reconciliation;
 pub mod service;
 pub mod shared_placement;
