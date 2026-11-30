@@ -25,6 +25,23 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
 
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Delete path grep proof
+        run: bash tools/check-delete-paths.sh
+      - name: Kani proofs
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: --lib
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: TLC model check
+        run: TLC_WORKERS=2 bash verification/tla/run-tlc.sh
+
   linux:
     runs-on: ubuntu-latest
     steps:

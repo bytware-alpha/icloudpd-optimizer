@@ -34,6 +34,7 @@ use crate::cli::{
 use crate::conversion_execution::{
     ConversionExecutionError, ConversionExecutionRequest, execute_measured_conversion,
 };
+use crate::delete_authority::{CountDecision, ModifyResult, RecentlyDeletedResult, count_decision};
 use crate::legacy_upload_migration::{
     LegacyUploadMigrationError, classify_legacy_upload_migration_records,
 };
@@ -7060,16 +7061,21 @@ fn delete_original_assets(
         active_lifecycle_asset_ids,
         &session,
         &mut client,
-        |manifest, asset_id, destination| {
-            let request =
-                uploaded_heic_delete_request(manifest, asset_id).map_err(MonitorError::Workflow)?;
+        |manifest, prevalidated, destination| {
+            let request = uploaded_heic_delete_request(manifest, prevalidated.asset_id())
+                .map_err(MonitorError::Workflow)?;
             let mut destination_session = session.clone();
             destination_session.database_scope = destination.database_scope;
             destination_session.zone = destination.clone();
-            heic_client
+            let resolved = heic_client
                 .resolve_uploaded_heic_asset(&destination_session, &request)
-                .map(|_| ())
-                .map_err(MonitorError::Upload)
+                .map_err(MonitorError::Upload)?;
+            let remote =
+                crate::delete_authority::RemoteHeicLive::from_resolved(prevalidated, &resolved)
+                    .map_err(MonitorError::Workflow)?;
+            let mirror = crate::delete_authority::MirrorOnNas::recheck(prevalidated)
+                .map_err(MonitorError::Workflow)?;
+            Ok(crate::delete_authority::LiveWitnesses { mirror, remote })
         },
     )?;
     Ok(())
@@ -7112,10 +7118,17 @@ fn is_upload_verified_delete_candidate(manifest: &Manifest, record: &AssetRecord
         && local_mirror_work_disposition(manifest, record) == LocalMirrorWorkDisposition::Current
 }
 
-struct PreparedDeleteItem {
+struct PrevalidatedDeleteItem {
     raw_bytes: u64,
     heic_bytes: u64,
     prevalidated: PrevalidatedDelete,
+}
+
+/// A delete that passed the whole chain; the only kind that can be submitted.
+struct PreparedDeleteItem {
+    raw_bytes: u64,
+    heic_bytes: u64,
+    authorized: crate::delete_authority::DeleteAuthorized,
 }
 
 struct ConfirmedDeleteItem {
@@ -7163,13 +7176,13 @@ struct DeleteCommitTotals {
 }
 
 struct DeletePreparationBatch {
-    prepared: Vec<PreparedDeleteItem>,
+    prepared: Vec<PrevalidatedDeleteItem>,
     changed_records: Vec<AssetRecord>,
     failures: Vec<MonitorError>,
 }
 
 struct DeletePreparationWindow {
-    prepared: Vec<PreparedDeleteItem>,
+    prepared: Vec<PrevalidatedDeleteItem>,
     preparation_wall_time_millis: u64,
     atomic_batch_commit_wall_time_micros: u64,
 }
@@ -7197,7 +7210,7 @@ fn measure_delete_phase<T>(operation: impl FnOnce() -> T) -> (T, Duration) {
 }
 
 struct DeletePreparationOutcome {
-    prepared: Option<PreparedDeleteItem>,
+    prepared: Option<PrevalidatedDeleteItem>,
     checkpoint_record: Option<AssetRecord>,
 }
 
@@ -7221,7 +7234,11 @@ fn delete_original_assets_with_client<
         active_lifecycle_asset_ids,
         session,
         client,
-        |_manifest, _asset_id, _destination| Ok(()),
+        |_manifest, prevalidated, _destination| {
+            Ok(crate::delete_authority::LiveWitnesses::for_test(
+                prevalidated,
+            ))
+        },
     )
 }
 
@@ -7238,7 +7255,11 @@ fn delete_original_assets_with_client_and_remote_heic_verifier<T, F>(
 ) -> Result<(), MonitorError>
 where
     T: CloudKitDeleteTransport + CloudKitOriginalAssetReadTransport,
-    F: FnMut(&Manifest, &str, &CloudKitLibraryDestination) -> Result<(), MonitorError>,
+    F: FnMut(
+        &Manifest,
+        &PrevalidatedDelete,
+        &CloudKitLibraryDestination,
+    ) -> Result<crate::delete_authority::LiveWitnesses, MonitorError>,
 {
     let total_started = Instant::now();
     let asset_ids = delete_lifecycle_asset_ids(manifest, config, active_lifecycle_asset_ids);
@@ -7298,7 +7319,8 @@ where
         timings.atomic_batch_commit_wall_time_micros = timings
             .atomic_batch_commit_wall_time_micros
             .saturating_add(preparation.atomic_batch_commit_wall_time_micros);
-        let mut grouped = BTreeMap::<CloudKitLibraryDestination, Vec<PreparedDeleteItem>>::new();
+        let mut grouped =
+            BTreeMap::<CloudKitLibraryDestination, Vec<PrevalidatedDeleteItem>>::new();
         for item in preparation.prepared {
             let request = item.prevalidated.request();
             grouped
@@ -7324,8 +7346,21 @@ where
                     zone_name: request.zone_name.clone(),
                     owner_record_name: request.owner_record_name.clone(),
                 };
-                match verify_remote_heic(manifest, &asset_id, &destination) {
-                    Ok(()) => verified_items.push(item),
+                let witnesses = verify_remote_heic(manifest, &item.prevalidated, &destination);
+                let authorized = witnesses.and_then(|witnesses| {
+                    crate::delete_authority::DeleteAuthorized::authorize(
+                        item.prevalidated,
+                        witnesses.mirror,
+                        witnesses.remote,
+                    )
+                    .map_err(MonitorError::Workflow)
+                });
+                match authorized {
+                    Ok(authorized) => verified_items.push(PreparedDeleteItem {
+                        raw_bytes: item.raw_bytes,
+                        heic_bytes: item.heic_bytes,
+                        authorized,
+                    }),
                     Err(error) => {
                         let message = error.to_string();
                         log_monitor_event(
@@ -8284,10 +8319,10 @@ where
 
     let all_asset_ids = items
         .iter()
-        .map(|item| item.prevalidated.asset_id().to_string())
+        .map(|item| item.authorized.prevalidated().asset_id().to_string())
         .collect::<Vec<_>>();
 
-    let first_request = items[0].prevalidated.request();
+    let first_request = items[0].authorized.prevalidated().request();
     let database_scope = first_request.database_scope;
     let zone_name = first_request.zone_name.clone();
     let mut destination_session = session.clone();
@@ -8300,15 +8335,16 @@ where
     let mut validation_failed = false;
     for item in &items {
         if let Err(error) = item
-            .prevalidated
+            .authorized
+            .prevalidated()
             .validate_live_raw_at(max_live_raw_age, now())
         {
             log_monitor_event(
                 "delete_live_raw_validation_failed",
                 summary.started_unix_seconds,
                 json!({
-                    "asset_id": item.prevalidated.asset_id(),
-                    "record_name": item.prevalidated.request().record_name,
+                    "asset_id": item.authorized.prevalidated().asset_id(),
+                    "record_name": item.authorized.prevalidated().request().record_name,
                     "max_age_seconds": max_live_raw_age.as_secs(),
                     "error": error.to_string(),
                 }),
@@ -8320,28 +8356,57 @@ where
     if validation_failed {
         return DeleteSubmissionResult::default();
     }
-    let batch_request = CloudKitDeleteBatchRequest {
-        requests: items
-            .iter()
-            .map(|item| item.prevalidated.request().clone())
-            .collect(),
+    let authorized_refs = items
+        .iter()
+        .map(|item| &item.authorized)
+        .collect::<Vec<_>>();
+    let authorized_batch = match crate::delete_authority::AuthorizedDeleteBatch::new(
+        &authorized_refs,
+        CLOUDKIT_RECORDS_MODIFY_MAX_OPERATIONS,
+    ) {
+        Ok(batch) => batch,
+        Err(refusal) => {
+            // Nothing was sent; every item stays approved and is retried.
+            log_monitor_event(
+                "delete_batch_refused",
+                summary.started_unix_seconds,
+                json!({
+                    "asset_ids": all_asset_ids,
+                    "refusal": format!("{refusal:?}"),
+                }),
+            );
+            record_monitor_failure(
+                summary,
+                MonitorError::Upload(UploadError::InvalidCloudKitDeleteRequest(
+                    "authorized delete batch refused",
+                )),
+            );
+            return DeleteSubmissionResult::default();
+        }
     };
+    let batch_request = authorized_batch.request().clone();
     let attempted_deletes = batch_request.requests.len();
     let modify_started = Instant::now();
     let outcomes = match client.delete_originals_batch_with_preflight(
         &destination_session,
-        &batch_request,
+        &authorized_batch,
         |_| {
             let request_time = now();
             let failures = items
                 .iter()
                 .filter_map(|item| {
-                    item.prevalidated
+                    item.authorized
+                        .prevalidated()
                         .validate_live_raw_at(max_live_raw_age, request_time)
                         .err()
                         .map(|error| DeletePreflightFailure {
-                            asset_id: item.prevalidated.asset_id().to_string(),
-                            record_name: item.prevalidated.request().record_name.clone(),
+                            asset_id: item.authorized.prevalidated().asset_id().to_string(),
+                            record_name: item
+                                .authorized
+                                .prevalidated()
+                                .request()
+                                .record_name
+                                .clone(),
                             error,
                         })
                 })
@@ -8442,9 +8507,10 @@ where
                             items
                                 .iter()
                                 .find(|item| {
-                                    item.prevalidated.request().record_name == request.record_name
+                                    item.authorized.prevalidated().request().record_name
+                                        == request.record_name
                                 })
-                                .map(|item| item.prevalidated.asset_id().to_string())
+                                .map(|item| item.authorized.prevalidated().asset_id().to_string())
                         })
                         .collect::<Vec<_>>();
                     let mut result = finish_delete_submission_with_recently_deleted(
@@ -8563,7 +8629,7 @@ fn finish_delete_submission_with_recently_deleted<
     let request = CloudKitDeleteBatchRequest {
         requests: confirmed
             .iter()
-            .map(|item| item.prepared.prevalidated.request().clone())
+            .map(|item| item.prepared.authorized.prevalidated().request().clone())
             .collect(),
     };
     let mut lookup_wall_time_millis = cloudkit_lookup_wall_time_millis;
@@ -8587,12 +8653,34 @@ fn finish_delete_submission_with_recently_deleted<
                     .map(|proof| (proof.record_name.clone(), proof))
                     .collect::<BTreeMap<_, _>>();
                 confirmed.retain_mut(|item| {
-                    let record_name = item.prepared.prevalidated.request().record_name.as_str();
-                    if let Some(proof) = proofs.get(record_name) {
+                    let record_name = item
+                        .prepared
+                        .authorized
+                        .prevalidated()
+                        .request()
+                        .record_name
+                        .as_str();
+                    let proof = proofs.get(record_name);
+                    let readback = if proof.is_some() {
+                        RecentlyDeletedResult::Proven
+                    } else {
+                        RecentlyDeletedResult::Missing
+                    };
+                    // The modify response (or the post-error lookup) paired
+                    // this record; the Kani-proved rule decides the count.
+                    if let (CountDecision::Count, Some(proof)) =
+                        (count_decision(ModifyResult::Reported, readback), proof)
+                    {
                         item.recently_deleted_proof = Some(proof.clone());
                         true
                     } else {
-                        review_asset_ids.push(item.prepared.prevalidated.asset_id().to_string());
+                        review_asset_ids.push(
+                            item.prepared
+                                .authorized
+                                .prevalidated()
+                                .asset_id()
+                                .to_string(),
+                        );
                         false
                     }
                 });
@@ -8600,6 +8688,11 @@ fn finish_delete_submission_with_recently_deleted<
             Err(error) => {
                 operator_action_required = error.is_reauthentication_required();
                 record_monitor_failure(summary, MonitorError::Upload(error));
+                // A failed readback is never counted (proved: always Hold).
+                debug_assert_eq!(
+                    count_decision(ModifyResult::Reported, RecentlyDeletedResult::LookupFailed),
+                    CountDecision::Hold
+                );
                 review_asset_ids.extend(all_asset_ids.iter().cloned());
                 confirmed.clear();
             }
@@ -8643,7 +8736,12 @@ fn pair_confirmed_delete_outcomes(
 
     let mut confirmed = Vec::new();
     for prepared in items {
-        let record_name = prepared.prevalidated.request().record_name.clone();
+        let record_name = prepared
+            .authorized
+            .prevalidated()
+            .request()
+            .record_name
+            .clone();
         if let Some(outcome) = outcomes_by_record_name.remove(&record_name) {
             confirmed.push(ConfirmedDeleteItem {
                 prepared,
@@ -8673,12 +8771,21 @@ fn stage_and_commit_confirmed_deletes(
 
     let mut staged = Manifest::new();
     for item in &confirmed {
-        staged.upsert_trusted(manifest.get(item.prepared.prevalidated.asset_id())?.clone());
+        staged.upsert_trusted(
+            manifest
+                .get(item.prepared.authorized.prevalidated().asset_id())?
+                .clone(),
+        );
     }
     let mut changed_records = Vec::with_capacity(confirmed.len());
     let mut totals = DeleteCommitTotals::default();
     for confirmed_item in confirmed {
-        let asset_id = confirmed_item.prepared.prevalidated.asset_id().to_string();
+        let asset_id = confirmed_item
+            .prepared
+            .authorized
+            .prevalidated()
+            .asset_id()
+            .to_string();
         let recently_deleted_proof =
             confirmed_item
                 .recently_deleted_proof
@@ -8688,7 +8795,7 @@ fn stage_and_commit_confirmed_deletes(
                 })?;
         let record = record_prevalidated_delete_execution_with_recently_deleted_proof(
             &mut staged,
-            confirmed_item.prepared.prevalidated,
+            confirmed_item.prepared.authorized.into_prevalidated(),
             confirmed_item.outcome,
             Some(recently_deleted_proof),
         )?;
@@ -8855,7 +8962,7 @@ fn prepare_delete_item(
     approved: &BTreeSet<String>,
     manifest: &mut Manifest,
     asset_id: &str,
-) -> Result<(Option<PreparedDeleteItem>, bool), MonitorError> {
+) -> Result<(Option<PrevalidatedDeleteItem>, bool), MonitorError> {
     prepare_delete_item_with_policy(delete_operator, approved, false, manifest, asset_id)
 }
 
@@ -8944,7 +9051,7 @@ fn prepare_delete_item_with_policy(
     auto_approve: bool,
     manifest: &mut Manifest,
     asset_id: &str,
-) -> Result<(Option<PreparedDeleteItem>, bool), MonitorError> {
+) -> Result<(Option<PrevalidatedDeleteItem>, bool), MonitorError> {
     let mut changed = false;
     if manifest.get(asset_id)?.state == State::UploadVerified {
         mark_delete_eligible(manifest, asset_id)?;
@@ -8997,7 +9104,7 @@ fn prepare_delete_item_with_policy(
     let heic_bytes = heic_size_bytes(manifest, asset_id)?;
     let prevalidated = prevalidate_approved_original_delete(manifest, asset_id)?;
     Ok((
-        Some(PreparedDeleteItem {
+        Some(PrevalidatedDeleteItem {
             raw_bytes,
             heic_bytes,
             prevalidated,
@@ -14049,12 +14156,22 @@ mod tests {
         config.delete_approval_path = Some(path);
     }
 
+    fn authorize_for_test(item: PrevalidatedDeleteItem) -> PreparedDeleteItem {
+        PreparedDeleteItem {
+            raw_bytes: item.raw_bytes,
+            heic_bytes: item.heic_bytes,
+            authorized: crate::delete_authority::DeleteAuthorized::authorize_for_test(
+                item.prevalidated,
+            ),
+        }
+    }
+
     /// Prepares a delete as if the operator's approval file named every
     /// original in the manifest.
     fn prepare_approved(
         manifest: &mut Manifest,
         asset_id: &str,
-    ) -> Result<(Option<PreparedDeleteItem>, bool), MonitorError> {
+    ) -> Result<(Option<PrevalidatedDeleteItem>, bool), MonitorError> {
         let approved = manifest
             .records()
             .keys()
@@ -20750,14 +20867,16 @@ printf '%s\n' "$workspace" >> '{}'
             &["asset-a".to_string(), "asset-b".to_string()],
             &test_delete_session(),
             &mut client,
-            |_manifest, asset_id, _destination| {
-                if asset_id == "asset-b" {
+            |_manifest, prevalidated, _destination| {
+                if prevalidated.asset_id() == "asset-b" {
                     Err(MonitorError::Upload(UploadError::UploadHttpStatus {
                         operation: "test",
                         status: 421,
                     }))
                 } else {
-                    Ok(())
+                    Ok(crate::delete_authority::LiveWitnesses::for_test(
+                        prevalidated,
+                    ))
                 }
             },
         )
@@ -21526,7 +21645,7 @@ printf '%s\n' "$workspace" >> '{}'
         };
 
         let submission = submit_prepared_delete_group_with_clock(
-            vec![first, second],
+            vec![authorize_for_test(first), authorize_for_test(second)],
             &test_delete_session(),
             &mut client,
             &mut summary,
@@ -21578,7 +21697,7 @@ printf '%s\n' "$workspace" >> '{}'
         };
 
         let submission = submit_prepared_delete_group(
-            vec![first, second],
+            vec![authorize_for_test(first), authorize_for_test(second)],
             &test_delete_session(),
             &mut client,
             &mut summary,
@@ -21623,7 +21742,7 @@ printf '%s\n' "$workspace" >> '{}'
             &mut manifest,
             1,
             vec![ConfirmedDeleteItem {
-                prepared: prepared.unwrap(),
+                prepared: authorize_for_test(prepared.unwrap()),
                 outcome: crate::upload::CloudKitDeleteOutcome {
                     record_name: "CPLAsset-asset-a".to_string(),
                     record_change_tag: "deleted-tag-a".to_string(),
@@ -21725,7 +21844,7 @@ printf '%s\n' "$workspace" >> '{}'
             };
 
             let submission = submit_prepared_delete_group(
-                vec![prepared],
+                vec![authorize_for_test(prepared)],
                 &session,
                 &mut client,
                 &mut summary,

@@ -1,0 +1,22 @@
+# Delete-chain verification
+
+An iCloud delete of a RAW original can only be sent with a `DeleteAuthorized`
+token (`src/delete_authority.rs`). This folder and the checks below are how
+that is proved and kept true.
+
+| What | How | Run |
+| --- | --- | --- |
+| The delete gate authorizes iff every link passed (RAW on NAS, HEIC decodes, readback, mirror proof, mirror re-hashed live, zone/owner, 30-day rule, remote HEIC live) | Kani, all 2^8 inputs | `just verify-kani` |
+| Any error or ambiguous readback is a hold, never a counted delete | Kani | `just verify-kani` |
+| A batch is non-empty, within the cap and CloudKit limit, one zone/owner, no repeats | Kani | `just verify-kani` |
+| No other code path builds or sends a delete | `tools/check-delete-paths.sh` (grep) + the type system (private fields, private senders) | `just verify-paths` |
+| Per-asset lifecycle across both lanes: retries, holds, reconcile, coalesced batches, partial batch failure, throttling, crash/restart mid-step, network drop, concurrent catch-up mirror | TLA+ (`tla/DeleteChain.tla`), TLC | `just verify-tla` |
+| Same rules on the real code | proptest + unit tests | `cargo test` |
+
+TLC safety invariants: no delete without the full chain, no double delete, no
+lost asset, count only confirmed deletes, no duplicate NAS file, batches within
+cap and one lane. Liveness: every hold is eventually retried or flagged, and
+every delete is eventually recorded.
+
+`MC.cfg` (3 assets over both lanes, cap 2, 1 retry, 1 crash): 7,508,287 states
+generated, 1,106,688 distinct, depth 46, safety and liveness, no errors.

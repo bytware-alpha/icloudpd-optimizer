@@ -320,6 +320,21 @@ apple-image-doctor tag='icloudpd-optimizer:local':
 oci-image-smoke tag='icloudpd-optimizer:local' runtime='podman':
     {{runtime}} run --rm {{tag}} doctor --json
 
+# Machine-checked proofs of the delete chain (Kani + TLC + grep proof).
+verify: verify-paths verify-kani verify-tla
+
+# Grep proof: no delete path except the DeleteAuthorized token path.
+verify-paths:
+    bash tools/check-delete-paths.sh
+
+# Kani bounded model checking of the delete gate, count rule and batch rule.
+verify-kani:
+    cargo kani --lib
+
+# TLC model check of the per-asset delete lifecycle (needs java).
+verify-tla model='MC':
+    bash verification/tla/run-tlc.sh {{model}}
+
 # Run the test suite.
 test:
     cargo test --locked

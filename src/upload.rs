@@ -571,6 +571,41 @@ pub struct CloudKitUploadedHeicAsset {
     pub size_bytes: u64,
 }
 
+/// Our uploaded HEIC record, resolved by its SHA-256, ready to delete.
+#[derive(Debug)]
+pub struct UploadedHeicDeleteTarget {
+    request: CloudKitDeleteRequest,
+    resolved: CloudKitUploadedHeicAsset,
+}
+
+impl UploadedHeicDeleteTarget {
+    /// For crate code that already resolved our uploaded HEIC by hash (the
+    /// legacy migration). Grep-checked by `tools/check-delete-paths.sh`.
+    pub(crate) fn from_hash_resolved_uploaded_heic(
+        resolved: &CloudKitUploadedHeicAsset,
+        destination: &CloudKitLibraryDestination,
+    ) -> Self {
+        Self {
+            request: CloudKitDeleteRequest {
+                record_name: resolved.record_name.clone(),
+                record_change_tag: resolved.record_change_tag.clone(),
+                database_scope: destination.database_scope,
+                zone_name: destination.zone_name.clone(),
+                owner_record_name: destination.owner_record_name.clone(),
+            },
+            resolved: resolved.clone(),
+        }
+    }
+
+    pub fn resolved(&self) -> &CloudKitUploadedHeicAsset {
+        &self.resolved
+    }
+
+    pub fn into_resolved(self) -> CloudKitUploadedHeicAsset {
+        self.resolved
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CloudKitResourceDownload {
     pub sha256: String,
@@ -1255,15 +1290,32 @@ impl<T: CloudKitDeleteTransport> CloudKitDeleteClient<T> {
         Ok(described)
     }
 
-    pub fn delete_original(
+    /// Deletes our own uploaded HEIC record. The target can only come from
+    /// [`Self::resolve_uploaded_heic_delete_target`], which found the record
+    /// by the uploaded HEIC's SHA-256, so it can never name a RAW original.
+    pub fn delete_uploaded_heic(
         &mut self,
         session: &CloudKitDeleteSession,
-        request: &CloudKitDeleteRequest,
+        target: &UploadedHeicDeleteTarget,
     ) -> Result<CloudKitDeleteOutcome, UploadError> {
-        self.delete_cpl_asset(session, request)
+        self.delete_single_record_unchecked(session, &target.request)
     }
 
-    pub fn delete_cpl_asset(
+    /// Sends one iCloud delete of RAW originals. The only way to delete an
+    /// original: the batch can only be built from `DeleteAuthorized` tokens.
+    pub fn delete_originals_batch_with_preflight<E, F>(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        batch: &crate::delete_authority::AuthorizedDeleteBatch,
+        preflight: F,
+    ) -> Result<Vec<CloudKitDeleteOutcome>, CloudKitDeleteBatchSendError<E>>
+    where
+        F: FnOnce(&Value) -> Result<(), E>,
+    {
+        self.send_delete_batch_with_preflight_unchecked(session, batch.request(), preflight)
+    }
+
+    fn delete_single_record_unchecked(
         &mut self,
         session: &CloudKitDeleteSession,
         request: &CloudKitDeleteRequest,
@@ -1283,7 +1335,8 @@ impl<T: CloudKitDeleteTransport> CloudKitDeleteClient<T> {
         parse_cloudkit_delete_response(response, request)
     }
 
-    pub fn delete_originals_batch(
+    #[cfg(test)]
+    fn send_delete_batch_unchecked(
         &mut self,
         session: &CloudKitDeleteSession,
         request: &CloudKitDeleteBatchRequest,
@@ -1296,7 +1349,7 @@ impl<T: CloudKitDeleteTransport> CloudKitDeleteClient<T> {
         parse_cloudkit_delete_batch_response(response, request)
     }
 
-    pub fn delete_originals_batch_with_preflight<E, F>(
+    fn send_delete_batch_with_preflight_unchecked<E, F>(
         &mut self,
         session: &CloudKitDeleteSession,
         request: &CloudKitDeleteBatchRequest,
@@ -1385,6 +1438,26 @@ impl<T: CloudKitDeleteTransport + CloudKitOriginalAssetReadTransport> CloudKitDe
             request,
             UploadedHeicInitialStateMode::RequireActive,
         )
+    }
+
+    /// Resolves our uploaded HEIC by hash and returns the only value
+    /// [`CloudKitDeleteClient::delete_uploaded_heic`] accepts.
+    pub fn resolve_uploaded_heic_delete_target(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        request: &CloudKitUploadedHeicResolveRequest,
+    ) -> Result<UploadedHeicDeleteTarget, UploadError> {
+        let resolved = self.resolve_uploaded_heic_asset(session, request)?;
+        Ok(UploadedHeicDeleteTarget {
+            request: CloudKitDeleteRequest {
+                record_name: resolved.record_name.clone(),
+                record_change_tag: resolved.record_change_tag.clone(),
+                database_scope: request.database_scope,
+                zone_name: request.zone_name.clone(),
+                owner_record_name: request.owner_record_name.clone(),
+            },
+            resolved,
+        })
     }
 
     pub fn inspect_uploaded_heic_asset_initial_state(
@@ -8899,3 +8972,7 @@ mod shared_library_move_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "upload_delete_wire_tests.rs"]
+mod delete_wire_tests;

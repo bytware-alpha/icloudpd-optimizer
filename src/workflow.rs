@@ -485,11 +485,51 @@ pub struct PrevalidatedDelete {
     raw_fingerprint: RawFileFingerprint,
     raw_sha256: String,
     validated_at: SystemTime,
+    checks: crate::delete_authority::ChainChecks,
 }
 
 impl PrevalidatedDelete {
     pub fn asset_id(&self) -> &str {
         &self.asset_id
+    }
+
+    /// The stored-proof links that were checked to build this token.
+    pub fn chain_checks(&self) -> crate::delete_authority::ChainChecks {
+        self.checks
+    }
+
+    pub fn uploaded_heic_asset_id(&self) -> &str {
+        &self.uploaded_heic_asset_id
+    }
+
+    /// The mirror proof exactly as validated for this token.
+    pub fn mirror_proof(&self) -> Result<IcloudpdLocalMirrorProof, WorkflowError> {
+        self.snapshot_proof(ICLOUDPD_LOCAL_MIRROR_PROOF)
+    }
+
+    /// The uploaded HEIC hash exactly as validated for this token.
+    pub fn uploaded_heic_sha256(&self) -> Result<String, WorkflowError> {
+        Ok(self
+            .snapshot_proof::<UploadProof>(UPLOAD_PROOF)?
+            .uploaded_heic_sha256)
+    }
+
+    fn snapshot_proof<T: DeserializeOwned>(
+        &self,
+        proof_key: &'static str,
+    ) -> Result<T, WorkflowError> {
+        let value = self
+            .proofs
+            .get(proof_key)
+            .ok_or_else(|| WorkflowError::MissingProof {
+                asset_id: self.asset_id.clone(),
+                proof_key: proof_key.to_string(),
+            })?;
+        serde_json::from_value(value.clone()).map_err(|source| WorkflowError::ProofDecode {
+            asset_id: self.asset_id.clone(),
+            proof_key,
+            source,
+        })
     }
 
     pub fn request(&self) -> &CloudKitDeleteRequest {
@@ -1732,10 +1772,36 @@ pub fn prevalidate_approved_original_delete(
         });
     }
 
-    let facts = revalidate_delete_plan_proofs(manifest, asset_id)?;
+    let (facts, stored) = revalidate_delete_plan_proofs_with_facts(manifest, asset_id)?;
     require_delete_safe_original(manifest, asset_id)?;
     let original = stored_proof::<OriginalAssetProof>(manifest, asset_id, ORIGINAL_ASSET_PROOF)?;
     let upload = stored_proof::<UploadProof>(manifest, asset_id, UPLOAD_PROOF)?;
+    // Each link is the result of its own check on the facts that were just
+    // validated; the token exists only if the gate passes all of them.
+    let checks = crate::delete_authority::ChainChecks {
+        raw_on_nas: !facts.raw_sha256.is_empty(),
+        heic_decodes: validate_heic_verification_flags(&stored.heic).is_ok(),
+        readback_verified: remote_readback_is_verified(manifest, asset_id)?,
+        mirror_proof: validate_icloudpd_local_mirror_proof(
+            &stored.mirror,
+            &stored.upload,
+            &stored.uploaded_heic_path,
+            &stored.heic,
+        )
+        .is_ok(),
+        mirror_live: false,
+        destination_match: require_matching_library_destination(UPLOAD_PROOF, &original, &upload)
+            .is_ok(),
+        age_rule: stored.source_age_seconds >= stored.source_age.min_age_seconds
+            && stored.source_age.min_age_seconds > 0,
+        remote_heic_live: false,
+    };
+    if !crate::delete_authority::stored_links_pass(checks) {
+        return Err(WorkflowError::DeleteNotSafe {
+            asset_id: asset_id.to_string(),
+            reason: "delete refused: a stored pre-delete check did not pass",
+        });
+    }
     let record = manifest.get(asset_id)?;
 
     Ok(PrevalidatedDelete {
@@ -1753,6 +1819,7 @@ pub fn prevalidate_approved_original_delete(
         raw_fingerprint: facts.raw_fingerprint,
         raw_sha256: facts.raw_sha256,
         validated_at: SystemTime::now(),
+        checks,
     })
 }
 
@@ -2200,15 +2267,25 @@ fn revalidate_delete_plan_proofs(
     manifest: &Manifest,
     asset_id: &str,
 ) -> Result<LiveDeleteFacts, WorkflowError> {
+    revalidate_delete_plan_proofs_with_facts(manifest, asset_id).map(|(live, _)| live)
+}
+
+fn revalidate_delete_plan_proofs_with_facts(
+    manifest: &Manifest,
+    asset_id: &str,
+) -> Result<(LiveDeleteFacts, PreDeleteFacts), WorkflowError> {
     let facts = validate_stored_delete_plan_proofs(manifest, asset_id)?;
     let record = manifest.get(asset_id)?;
     let nas = stored_proof::<NasRawProof>(manifest, asset_id, NAS_PROOF)?;
     let raw_fingerprint = reprove_nas_proof(record, &nas, facts.source_age.min_age_seconds)?;
 
-    Ok(LiveDeleteFacts {
-        raw_fingerprint,
-        raw_sha256: nas.sha256,
-    })
+    Ok((
+        LiveDeleteFacts {
+            raw_fingerprint,
+            raw_sha256: nas.sha256,
+        },
+        facts,
+    ))
 }
 
 fn validate_stored_delete_plan_proofs(
@@ -3786,6 +3863,7 @@ mod provenance_tests {
             raw_fingerprint,
             raw_sha256: "0".repeat(64),
             validated_at: SystemTime::now(),
+            checks: crate::delete_authority::ChainChecks::default(),
         };
 
         let error = prevalidated
@@ -3796,6 +3874,116 @@ mod provenance_tests {
             error,
             WorkflowError::PrevalidatedDeleteStale { field, .. } if field == "raw_sha256"
         ));
+    }
+
+    fn token_with_mirror(dir: &Path, mirror_bytes: &[u8], checks_pass: bool) -> PrevalidatedDelete {
+        use sha2::{Digest, Sha256};
+        let raw_path = dir.join("IMG_0002.dng");
+        std::fs::write(&raw_path, b"raw-bytes").expect("raw should be written");
+        let raw_fingerprint = RawFileFingerprint::capture(&raw_path).expect("fingerprint");
+        let uploaded = b"uploaded-heic-bytes";
+        let sha = format!("{:x}", Sha256::digest(uploaded));
+        let mirror_path = dir.join("heic-asset-2.HEIC");
+        std::fs::write(&mirror_path, mirror_bytes).expect("mirror should be written");
+        let mut proofs = BTreeMap::new();
+        proofs.insert(
+            ICLOUDPD_LOCAL_MIRROR_PROOF.to_string(),
+            serde_json::to_value(IcloudpdLocalMirrorProof {
+                uploaded_heic_asset_id: "heic-asset-2".to_string(),
+                uploaded_heic_sha256: sha.clone(),
+                uploaded_heic_path: dir.join("work.HEIC"),
+                icloudpd_download_path: mirror_path,
+                size_bytes: uploaded.len() as u64,
+            })
+            .unwrap(),
+        );
+        proofs.insert(
+            UPLOAD_PROOF.to_string(),
+            serde_json::json!({"uploaded_heic_sha256": sha}),
+        );
+        let all = crate::delete_authority::ChainChecks {
+            raw_on_nas: true,
+            heic_decodes: true,
+            readback_verified: true,
+            mirror_proof: true,
+            mirror_live: false,
+            destination_match: true,
+            age_rule: true,
+            remote_heic_live: false,
+        };
+        PrevalidatedDelete {
+            asset_id: "asset-2".to_string(),
+            raw_path,
+            request: CloudKitDeleteRequest {
+                record_name: "original-record-2".to_string(),
+                record_change_tag: "tag-1".to_string(),
+                database_scope: CloudKitDatabaseScope::Private,
+                zone_name: "PrimarySync".to_string(),
+                owner_record_name: None,
+            },
+            uploaded_heic_asset_id: "heic-asset-2".to_string(),
+            proofs,
+            raw_fingerprint,
+            raw_sha256: "0".repeat(64),
+            validated_at: SystemTime::now(),
+            checks: if checks_pass {
+                all
+            } else {
+                crate::delete_authority::ChainChecks {
+                    age_rule: false,
+                    ..all
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn mirror_recheck_accepts_only_the_exact_heic_on_the_nas() {
+        use crate::delete_authority::MirrorOnNas;
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let good = token_with_mirror(tempdir.path(), b"uploaded-heic-bytes", true);
+        assert!(MirrorOnNas::recheck(&good).is_ok());
+
+        let changed_dir = tempfile::tempdir().expect("tempdir");
+        let changed = token_with_mirror(changed_dir.path(), b"uploaded-heic-bytez", true);
+        assert!(MirrorOnNas::recheck(&changed).is_err());
+
+        let missing_dir = tempfile::tempdir().expect("tempdir");
+        let missing = token_with_mirror(missing_dir.path(), b"uploaded-heic-bytes", true);
+        std::fs::remove_file(missing.mirror_proof().unwrap().icloudpd_download_path).unwrap();
+        assert!(MirrorOnNas::recheck(&missing).is_err());
+    }
+
+    #[test]
+    fn authorize_refuses_a_token_with_any_failed_stored_link() {
+        use crate::delete_authority::{DeleteAuthorized, LiveWitnesses};
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let failed = token_with_mirror(tempdir.path(), b"uploaded-heic-bytes", false);
+        let witnesses = LiveWitnesses::for_test(&failed);
+        assert!(DeleteAuthorized::authorize(failed, witnesses.mirror, witnesses.remote).is_err());
+        let ok_dir = tempfile::tempdir().expect("tempdir");
+        let ok = token_with_mirror(ok_dir.path(), b"uploaded-heic-bytes", true);
+        let witnesses = LiveWitnesses::for_test(&ok);
+        let authorized = DeleteAuthorized::authorize(ok, witnesses.mirror, witnesses.remote)
+            .expect("a full chain is authorized");
+        assert_eq!(
+            crate::delete_authority::gate(authorized.checks()),
+            crate::delete_authority::Gate::Authorized
+        );
+    }
+
+    #[test]
+    fn witnesses_for_another_asset_are_refused() {
+        use crate::delete_authority::{DeleteAuthorized, LiveWitnesses};
+        let a_dir = tempfile::tempdir().expect("tempdir");
+        let b_dir = tempfile::tempdir().expect("tempdir");
+        let a = token_with_mirror(a_dir.path(), b"uploaded-heic-bytes", true);
+        let mut b = token_with_mirror(b_dir.path(), b"uploaded-heic-bytes", true);
+        b.asset_id = "asset-other".to_string();
+        let witnesses_for_b = LiveWitnesses::for_test(&b);
+        assert!(
+            DeleteAuthorized::authorize(a, witnesses_for_b.mirror, witnesses_for_b.remote).is_err()
+        );
     }
 
     #[test]

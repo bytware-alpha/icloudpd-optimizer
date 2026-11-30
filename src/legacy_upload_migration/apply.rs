@@ -765,15 +765,16 @@ impl RetiredReplacementDeleteAdapter for ProductionRetiredReplacementDeleteAdapt
     ) -> Result<CloudKitDeleteOutcome, Self::Error> {
         let session = self.destination_session(replacement);
         self.client
-            .delete_cpl_asset(
+            .delete_uploaded_heic(
                 &session,
-                &CloudKitDeleteRequest {
-                    record_name: resolved.record_name.clone(),
-                    record_change_tag: resolved.record_change_tag.clone(),
-                    database_scope: replacement.destination.database_scope,
-                    zone_name: replacement.destination.zone_name.clone(),
-                    owner_record_name: replacement.destination.owner_record_name.clone(),
-                },
+                &crate::upload::UploadedHeicDeleteTarget::from_hash_resolved_uploaded_heic(
+                    resolved,
+                    &CloudKitLibraryDestination {
+                        database_scope: replacement.destination.database_scope,
+                        zone_name: replacement.destination.zone_name.clone(),
+                        owner_record_name: replacement.destination.owner_record_name.clone(),
+                    },
+                ),
             )
             .map_err(|_| LegacyUploadMigrationApplyError::Remote)
     }

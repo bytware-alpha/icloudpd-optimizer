@@ -4,6 +4,7 @@ pub mod cli;
 pub mod conversion;
 pub mod conversion_backend;
 pub mod conversion_execution;
+pub mod delete_authority;
 #[cfg(target_os = "macos")]
 pub mod keychain_authorization;
 pub mod legacy_upload_migration;

@@ -11679,18 +11679,14 @@ fn workflow_delete_uploaded_heic(args: WorkflowDeleteUploadedHeicArgs) -> Result
     let session = load_cloudkit_delete_session(&args.session)?;
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
-    let resolved = client.resolve_uploaded_heic_asset(&session, &request)?;
-    let outcome = client.delete_cpl_asset(
-        &session,
-        &CloudKitDeleteRequest {
-            record_name: resolved.record_name.clone(),
-            record_change_tag: resolved.record_change_tag.clone(),
-            database_scope: request.database_scope,
-            zone_name: request.zone_name.clone(),
-            owner_record_name: request.owner_record_name.clone(),
-        },
+    let target = client.resolve_uploaded_heic_delete_target(&session, &request)?;
+    let outcome = client.delete_uploaded_heic(&session, &target)?;
+    record_uploaded_heic_delete(
+        &mut manifest,
+        &args.asset_id,
+        target.into_resolved(),
+        outcome,
     )?;
-    record_uploaded_heic_delete(&mut manifest, &args.asset_id, resolved, outcome)?;
     save_manifest_changes(&baseline, &manifest, &args.manifest)
 }
 
@@ -12012,16 +12008,27 @@ fn workflow_delete_execute(args: WorkflowDeleteExecuteArgs) -> Result<(), CliErr
     // HEIC immediately before the original delete is submitted.
     let heic_transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut heic_client = CloudKitUploadedHeicReadClient::new(heic_transport);
-    heic_client.resolve_uploaded_heic_asset(&destination_session, &uploaded_heic)?;
+    let resolved = heic_client.resolve_uploaded_heic_asset(&destination_session, &uploaded_heic)?;
+    let remote = crate::delete_authority::RemoteHeicLive::from_resolved(&prevalidated, &resolved)?;
+    let mirror = crate::delete_authority::MirrorOnNas::recheck(&prevalidated)?;
+    let authorized =
+        crate::delete_authority::DeleteAuthorized::authorize(prevalidated, mirror, remote)?;
+    let batch =
+        crate::delete_authority::AuthorizedDeleteBatch::new(&[&authorized], 1).map_err(|_| {
+            CliError::Upload(UploadError::InvalidCloudKitDeleteRequest(
+                "authorized delete batch could not be built",
+            ))
+        })?;
+    let request = batch.request().clone();
 
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
-    let request = CloudKitDeleteBatchRequest {
-        requests: vec![prevalidated.request().clone()],
-    };
-    let send = client.delete_originals_batch_with_preflight(&destination_session, &request, |_| {
-        prevalidated.validate_live_raw(Duration::from_secs(30))
+    let send = client.delete_originals_batch_with_preflight(&destination_session, &batch, |_| {
+        authorized
+            .prevalidated()
+            .validate_live_raw(Duration::from_secs(30))
     });
+    let prevalidated = authorized.into_prevalidated();
     match send {
         Ok(mut outcomes) => {
             if outcomes.len() != 1 {
