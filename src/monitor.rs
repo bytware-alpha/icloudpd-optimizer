@@ -609,6 +609,14 @@ fn default_scan_root_preflight_timeout_seconds() -> u64 {
     DEFAULT_SCAN_ROOT_PREFLIGHT_TIMEOUT_SECONDS
 }
 
+fn default_per_photo_delete_max_batch() -> usize {
+    10
+}
+
+fn default_per_photo_delete_coalesce_millis() -> u64 {
+    3_000
+}
+
 fn default_local_mirror_timeout_seconds() -> u64 {
     DEFAULT_LOCAL_MIRROR_TIMEOUT_SECONDS
 }
@@ -738,6 +746,26 @@ pub struct MonitorConfig {
     /// from iCloud, not from this file. Never touches the NAS.
     #[serde(default)]
     pub prune_local_heic_after_readback: bool,
+    /// Right after a verified readback, write that asset's uploaded HEIC from
+    /// iCloud (same lane session, same bytes the readback hash-checked) to the
+    /// exact path iCloudPD would use, `<raw dir>/<asset id>.HEIC`, without
+    /// overwriting anything. iCloudPD later sees the same file and skips it.
+    /// Requires `mirror_wait_for_icloudpd_download`.
+    #[serde(default)]
+    pub per_photo_heic_pull: bool,
+    /// Delete each original as soon as its own lifecycle makes it ready,
+    /// through the same `DeleteAuthorized` path, coalescing only deletes that
+    /// are ready within `per_photo_delete_coalesce_millis`, at most
+    /// `per_photo_delete_max_batch` per request. Requires `auto_delete`.
+    #[serde(default)]
+    pub per_photo_delete: bool,
+    #[serde(default = "default_per_photo_delete_max_batch")]
+    pub per_photo_delete_max_batch: usize,
+    #[serde(default = "default_per_photo_delete_coalesce_millis")]
+    pub per_photo_delete_coalesce_millis: u64,
+    /// In-process override of the delete window (not read from JSON).
+    #[serde(skip)]
+    pub delete_window_override: Option<usize>,
     /// Skip new conversions while `heic_output_dir` has less free space.
     #[serde(default)]
     pub min_free_bytes_for_conversion: u64,
@@ -868,6 +896,11 @@ impl MonitorConfig {
             auto_approve_fully_gated: false,
             mirror_wait_for_icloudpd_download: false,
             prune_local_heic_after_readback: false,
+            per_photo_heic_pull: false,
+            per_photo_delete: false,
+            per_photo_delete_max_batch: default_per_photo_delete_max_batch(),
+            per_photo_delete_coalesce_millis: default_per_photo_delete_coalesce_millis(),
+            delete_window_override: None,
             min_free_bytes_for_conversion: 0,
             nas_index_path: None,
             nas_index_roots: Vec::new(),
@@ -920,6 +953,31 @@ impl MonitorConfig {
         if self.nas_index_path.is_some() && self.nas_index_refresh_interval_seconds == 0 {
             return Err(MonitorError::InvalidConfig {
                 message: "nas_index_refresh_interval_seconds must be positive".to_string(),
+            });
+        }
+        if self.per_photo_heic_pull && !self.mirror_wait_for_icloudpd_download {
+            return Err(MonitorError::InvalidConfig {
+                message: "per_photo_heic_pull requires mirror_wait_for_icloudpd_download"
+                    .to_string(),
+            });
+        }
+        if self.per_photo_delete && !self.auto_delete {
+            return Err(MonitorError::InvalidConfig {
+                message: "per_photo_delete requires auto_delete".to_string(),
+            });
+        }
+        if self.per_photo_delete
+            && !(1..=PER_PHOTO_DELETE_MAX_BATCH_LIMIT).contains(&self.per_photo_delete_max_batch)
+        {
+            return Err(MonitorError::InvalidConfig {
+                message: format!(
+                    "per_photo_delete_max_batch must be between 1 and {PER_PHOTO_DELETE_MAX_BATCH_LIMIT}"
+                ),
+            });
+        }
+        if self.per_photo_delete && self.per_photo_delete_coalesce_millis > 10_000 {
+            return Err(MonitorError::InvalidConfig {
+                message: "per_photo_delete_coalesce_millis must be at most 10000".to_string(),
             });
         }
         if self.prune_local_heic_after_readback && !self.mirror_wait_for_icloudpd_download {
@@ -2883,6 +2941,24 @@ where
         }),
     );
 
+    let (per_photo_delete_sender, per_photo_deleter) =
+        if config.per_photo_delete && config.auto_delete {
+            let (sender, receiver) = mpsc::channel::<String>();
+            let deleter = PerPhotoDeleter {
+                config: config.clone(),
+                state_store: Arc::clone(state_store),
+                manifest: Arc::clone(&shared_manifest),
+                summary: Arc::clone(&shared_summary),
+                receiver,
+                delete: Box::new(|config, state_store, manifest, summary, asset_ids| {
+                    delete_original_assets(config, state_store, manifest, summary, asset_ids)
+                }),
+            };
+            (Some(sender), Some(thread::spawn(move || deleter.run())))
+        } else {
+            (None, None)
+        };
+
     let mut handles = Vec::with_capacity(worker_count);
     for worker_index in 0..worker_count {
         let config = config.clone();
@@ -2895,6 +2971,7 @@ where
         let state_store = Arc::clone(state_store);
         let base_read_session = base_read_session.as_ref().map(Arc::clone);
         let adjusted_source_transport_factory = adjusted_source_transport_factory.clone();
+        let per_photo_delete = per_photo_delete_sender.clone();
         let worker_id = worker_index + 1;
         handles.push(thread::spawn(move || {
             run_rolling_lifecycle_worker(
@@ -2910,6 +2987,7 @@ where
                     state_store,
                     base_read_session,
                     adjusted_source_transport_factory,
+                    per_photo_delete,
                     _transport: std::marker::PhantomData,
                 },
             )
@@ -2934,6 +3012,19 @@ where
                 }
             }
         }
+    }
+
+    // All workers are done: close the channel and let the deleter finish the
+    // deletes already handed to it before the pool's state is copied back.
+    drop(per_photo_delete_sender);
+    if let Some(deleter) = per_photo_deleter
+        && deleter.join().is_err()
+        && first_error.is_none()
+    {
+        first_error = Some(MonitorError::CommandFailed {
+            program: "icloudpd-optimizer",
+            message: "per-photo deleter panicked".to_string(),
+        });
     }
 
     if let Some(error) = first_error {
@@ -3708,6 +3799,204 @@ pub(crate) fn rolling_remote_readback_due(record: &AssetRecord, config: &Monitor
             .contains_key(crate::workflow::REMOTE_READBACK_PROOF)
 }
 
+/// True when this asset's own lifecycle has made it ready to delete. The
+/// deleter still runs every pre-delete check through `DeleteAuthorized`.
+fn per_photo_delete_ready(manifest: &Manifest, asset_id: &str) -> bool {
+    manifest.records().get(asset_id).is_some_and(|record| {
+        is_upload_verified_delete_candidate(manifest, record)
+            || (!remote_mutation_blocked(record)
+                && matches!(record.state, State::DeleteEligible | State::DeleteApproved))
+    })
+}
+
+/// Deletes each original as soon as its worker reports it ready. Coalesces
+/// only deletes that arrive within the coalesce window, at most
+/// `per_photo_delete_max_batch` per request, and goes through the same
+/// `delete_original_assets` path (every check, Recently Deleted readback,
+/// holds). Any delete that does not end Deleted starts a backoff; anything
+/// skipped stays for the pass-level delete batch and the catch-up job.
+type PerPhotoDeleteFn = Box<
+    dyn FnMut(
+            &MonitorConfig,
+            &AssetStateStore,
+            &mut Manifest,
+            &mut MonitorScanSummary,
+            &[String],
+        ) -> Result<(), MonitorError>
+        + Send,
+>;
+
+struct PerPhotoDeleter {
+    config: MonitorConfig,
+    state_store: Arc<AssetStateStore>,
+    manifest: Arc<Mutex<Manifest>>,
+    summary: Arc<Mutex<MonitorScanSummary>>,
+    receiver: mpsc::Receiver<String>,
+    delete: PerPhotoDeleteFn,
+}
+
+#[derive(Debug)]
+struct PerPhotoDeleteBatchRecord {
+    #[cfg_attr(not(test), allow(dead_code))]
+    asset_ids: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    deleted: usize,
+}
+
+const PER_PHOTO_DELETE_BACKOFF_START: Duration = Duration::from_secs(30);
+const PER_PHOTO_DELETE_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+impl PerPhotoDeleter {
+    fn run(mut self) -> Vec<PerPhotoDeleteBatchRecord> {
+        let mut history = Vec::new();
+        let mut window_config = self.config.clone();
+        window_config.delete_window_override = Some(
+            self.config
+                .per_photo_delete_max_batch
+                .clamp(1, PER_PHOTO_DELETE_MAX_BATCH_LIMIT),
+        );
+        let max_batch = window_config.delete_window_override.unwrap_or(1);
+        let coalesce = Duration::from_millis(self.config.per_photo_delete_coalesce_millis);
+        let mut backoff_until: Option<Instant> = None;
+        let mut next_backoff = PER_PHOTO_DELETE_BACKOFF_START;
+        let mut attempted = BTreeSet::<String>::new();
+        let mut stopped = false;
+        while let Ok(first) = self.receiver.recv() {
+            let mut batch = vec![first];
+            let deadline = Instant::now() + coalesce;
+            while batch.len() < max_batch {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match self.receiver.recv_timeout(wait) {
+                    Ok(asset_id) => batch.push(asset_id),
+                    Err(_) => break,
+                }
+            }
+            batch.sort();
+            batch.dedup();
+            batch.retain(|asset_id| !attempted.contains(asset_id));
+            if batch.is_empty() {
+                continue;
+            }
+            let scan_started = shared_scan_started(&self.summary).unwrap_or_default();
+            let deferred_reason = if stopped {
+                Some("deleter_stopped")
+            } else if rolling_network_paused() {
+                Some("network_paused")
+            } else if backoff_until.is_some_and(|until| Instant::now() < until) {
+                Some("backoff")
+            } else {
+                None
+            };
+            if let Some(reason) = deferred_reason {
+                log_monitor_event(
+                    "per_photo_delete_deferred",
+                    scan_started,
+                    json!({"asset_ids": batch, "reason_code": reason}),
+                );
+                continue;
+            }
+            let started = Instant::now();
+            let mut local_summary = MonitorScanSummary {
+                started_unix_seconds: scan_started,
+                ..MonitorScanSummary::default()
+            };
+            let outcome = (|| -> Result<(Vec<String>, usize), MonitorError> {
+                let mut manifest = lock_shared(&self.manifest, "rolling lifecycle manifest")?;
+                let ready = batch
+                    .iter()
+                    .filter(|asset_id| per_photo_delete_ready(&manifest, asset_id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if ready.is_empty() {
+                    return Ok((ready, 0));
+                }
+                (self.delete)(
+                    &window_config,
+                    &self.state_store,
+                    &mut manifest,
+                    &mut local_summary,
+                    &ready,
+                )?;
+                let deleted = ready
+                    .iter()
+                    .filter(|asset_id| {
+                        manifest
+                            .records()
+                            .get(asset_id.as_str())
+                            .is_some_and(|record| record.state == State::Deleted)
+                    })
+                    .count();
+                Ok((ready, deleted))
+            })();
+            if let Ok(mut summary) = lock_shared(&self.summary, "rolling lifecycle summary") {
+                summary.originals_deleted = summary
+                    .originals_deleted
+                    .saturating_add(local_summary.originals_deleted);
+                summary.deleted_raw_bytes = summary
+                    .deleted_raw_bytes
+                    .saturating_add(local_summary.deleted_raw_bytes);
+                summary.bytes_saved = summary
+                    .bytes_saved
+                    .saturating_add(local_summary.bytes_saved);
+                summary.failures = summary.failures.saturating_add(local_summary.failures);
+                if local_summary.last_error.is_some() {
+                    summary.last_error = local_summary.last_error.clone();
+                }
+            }
+            match outcome {
+                Ok((ready, deleted)) => {
+                    attempted.extend(ready.iter().cloned());
+                    let held = ready.len().saturating_sub(deleted);
+                    if held > 0 {
+                        backoff_until = Some(Instant::now() + next_backoff);
+                        next_backoff = (next_backoff * 2).min(PER_PHOTO_DELETE_BACKOFF_MAX);
+                    } else if !ready.is_empty() {
+                        backoff_until = None;
+                        next_backoff = PER_PHOTO_DELETE_BACKOFF_START;
+                    }
+                    history.push(PerPhotoDeleteBatchRecord {
+                        asset_ids: ready.clone(),
+                        deleted,
+                    });
+                    log_monitor_event(
+                        "per_photo_delete_batch_finished",
+                        scan_started,
+                        json!({
+                            "asset_ids": ready,
+                            "ready": ready.len(),
+                            "deleted": deleted,
+                            "not_deleted": held,
+                            "backoff_seconds": backoff_until
+                                .map(|until| until.saturating_duration_since(Instant::now()).as_secs()),
+                            "wall_time_millis": started.elapsed().as_millis() as u64,
+                        }),
+                    );
+                }
+                Err(error) => {
+                    // Unexpected error (mount, state store): stop per-photo
+                    // deletes for this pool; the pass-level batch handles the rest.
+                    attempted.extend(batch.iter().cloned());
+                    stopped = true;
+                    log_monitor_event(
+                        "per_photo_delete_batch_failed",
+                        scan_started,
+                        json!({
+                            "asset_ids": batch,
+                            "error": error.to_string(),
+                            "wall_time_millis": started.elapsed().as_millis() as u64,
+                        }),
+                    );
+                    if let Ok(mut summary) = lock_shared(&self.summary, "rolling lifecycle summary")
+                    {
+                        record_monitor_failure(&mut summary, error);
+                    }
+                }
+            }
+        }
+        history
+    }
+}
+
 struct RollingLifecycleWorkerContext<T, F> {
     config: MonitorConfig,
     queue: Arc<Mutex<VecDeque<String>>>,
@@ -3719,6 +4008,7 @@ struct RollingLifecycleWorkerContext<T, F> {
     state_store: Arc<AssetStateStore>,
     base_read_session: Option<Arc<CloudKitDeleteSession>>,
     adjusted_source_transport_factory: F,
+    per_photo_delete: Option<mpsc::Sender<String>>,
     _transport: std::marker::PhantomData<T>,
 }
 
@@ -3741,6 +4031,7 @@ where
         state_store,
         base_read_session,
         adjusted_source_transport_factory,
+        per_photo_delete,
         _transport: _,
     } = context;
     let mut adjusted_source_resolver = base_read_session
@@ -3782,6 +4073,17 @@ where
             run_rolling_asset_lifecycle(&asset_id, &stage_permits, &mut execution)?
         };
         let state_after = shared_asset_state_name(&manifest, &asset_id)?;
+        if let Some(per_photo_delete) = per_photo_delete.as_ref() {
+            let ready = {
+                let snapshot = lock_shared(&manifest, "rolling lifecycle manifest")?;
+                per_photo_delete_ready(&snapshot, &asset_id)
+            };
+            if ready {
+                // The deleter re-runs every check; a closed channel just
+                // leaves the asset for the pass-level delete batch.
+                let _ = per_photo_delete.send(asset_id.clone());
+            }
+        }
         let no_forward_movement = delta.conversions_completed == 0
             && delta.adjusted_sources_resolved == 0
             && delta.heics_verified == 0
@@ -4039,8 +4341,42 @@ pub(crate) fn run_rolling_asset_remote_readback_with<
         json!({"asset_id": asset_id, "mode": "rolling_asset_queue"}),
     );
     let started = Instant::now();
-    let result =
-        crate::workflow::verify_remote_readback(&mut snapshot, asset_id, session, transport);
+    let mut pull = targeted_heic_pull_destination(config, &expected).and_then(|destination| {
+        match crate::local_mirror::begin_targeted_heic_pull(&destination) {
+            Ok(pull) => Some(pull),
+            Err(error) => {
+                log_monitor_event(
+                    "targeted_heic_pull_skipped",
+                    scan_started,
+                    json!({"asset_id": asset_id, "error": error.to_string()}),
+                );
+                None
+            }
+        }
+    });
+    let mut result = crate::workflow::verify_remote_readback_into(
+        &mut snapshot,
+        asset_id,
+        session,
+        transport,
+        pull.as_mut().map(|pull| pull.file()),
+    );
+    if pull.is_some() && targeted_pull_write_failed(&result) {
+        // Writing to the NAS failed, not the readback: drop the pull (its
+        // temp file only) and read back without it, so the asset still moves.
+        log_monitor_event(
+            "targeted_heic_pull_failed",
+            scan_started,
+            json!({"asset_id": asset_id, "error": result.as_ref().err().map(ToString::to_string)}),
+        );
+        pull = None;
+        snapshot = {
+            let shared = lock_shared(manifest, "rolling lifecycle manifest")?;
+            shared.snapshot_record(asset_id)?
+        };
+        result =
+            crate::workflow::verify_remote_readback(&mut snapshot, asset_id, session, transport);
+    }
     let wall_time_millis = started.elapsed().as_millis() as u64;
     match result {
         Ok(()) => {
@@ -4072,6 +4408,9 @@ pub(crate) fn run_rolling_asset_remote_readback_with<
                 let mut summary = lock_shared(summary, "rolling lifecycle summary")?;
                 summary.remote_readbacks_verified =
                     summary.remote_readbacks_verified.saturating_add(1);
+            }
+            if let Some(pull) = pull.take() {
+                finish_targeted_heic_pull(pull, committed, &snapshot, asset_id, scan_started);
             }
             if committed && config.prune_local_heic_after_readback {
                 let record = lock_shared(manifest, "rolling lifecycle manifest")?
@@ -4122,6 +4461,85 @@ pub(crate) fn run_rolling_asset_remote_readback_with<
             Ok(RollingAssetStepOutcome::failed(false))
         }
     }
+}
+
+/// Where the per-photo pull writes this asset's HEIC: the exact iCloudPD
+/// path, only when no copy exists yet and no mirror proof is recorded.
+fn targeted_heic_pull_destination(config: &MonitorConfig, record: &AssetRecord) -> Option<PathBuf> {
+    if !config.per_photo_heic_pull
+        || !config.mirror_wait_for_icloudpd_download
+        || !record.raw_path.starts_with(&config.download_root)
+        || record
+            .proofs
+            .contains_key(crate::workflow::ICLOUDPD_LOCAL_MIRROR_PROOF)
+        || icloudpd_sibling_heic(record).is_some()
+        || indexed_heic_copy_present(record)
+    {
+        return None;
+    }
+    let parent = record.raw_path.parent()?;
+    parent
+        .is_dir()
+        .then(|| parent.join(format!("{}.HEIC", record.asset_id)))
+}
+
+fn targeted_pull_write_failed(result: &Result<(), WorkflowError>) -> bool {
+    matches!(
+        result,
+        Err(WorkflowError::RemoteReadback(UploadError::ReadUploadResponse { operation, .. }))
+            if *operation == "resource_download_write" || *operation == "resource_download_sync"
+    )
+}
+
+fn finish_targeted_heic_pull(
+    pull: crate::local_mirror::TargetedHeicPull,
+    committed: bool,
+    verified: &Manifest,
+    asset_id: &str,
+    scan_started: u64,
+) {
+    let destination = pull.destination().to_path_buf();
+    if !committed {
+        // Readback not recorded: install nothing (drop removes the temp file).
+        log_monitor_event(
+            "targeted_heic_pull_finished",
+            scan_started,
+            json!({"asset_id": asset_id, "installed": false, "reason": "readback_not_committed"}),
+        );
+        return;
+    }
+    let readback = verified
+        .get(asset_id)
+        .ok()
+        .and_then(|record| record.proofs.get(crate::workflow::REMOTE_READBACK_PROOF))
+        .and_then(|proof| {
+            Some((
+                proof.get("uploaded_heic_asset_id")?.as_str()?.to_string(),
+                proof.get("matched_heic_sha256")?.as_str()?.to_string(),
+                proof.get("size_bytes")?.as_u64()?,
+            ))
+        });
+    let Some((uploaded_heic_asset_id, sha256, size_bytes)) = readback else {
+        log_monitor_event(
+            "targeted_heic_pull_finished",
+            scan_started,
+            json!({"asset_id": asset_id, "installed": false, "reason": "readback_proof_unreadable"}),
+        );
+        return;
+    };
+    let result = pull.finish(&uploaded_heic_asset_id, &sha256, size_bytes);
+    log_monitor_event(
+        "targeted_heic_pull_finished",
+        scan_started,
+        json!({
+            "asset_id": asset_id,
+            "installed": matches!(result, Ok(true)),
+            "already_present": matches!(result, Ok(false)),
+            "path": destination,
+            "size_bytes": size_bytes,
+            "error": result.err().map(|error| error.to_string()),
+        }),
+    );
 }
 
 fn run_rolling_adjusted_source_resolution<T: CloudKitAdjustedSourceTransport>(
@@ -7562,9 +7980,13 @@ fn delete_batch_finished_fields(
     })
 }
 
+/// Upper bound on one per-photo delete request.
+const PER_PHOTO_DELETE_MAX_BATCH_LIMIT: usize = 10;
+
 fn delete_submission_window_size(config: &MonitorConfig, queued_assets: usize) -> usize {
     config
-        .jobs
+        .delete_window_override
+        .unwrap_or(config.jobs)
         .clamp(1, CLOUDKIT_RECORDS_MODIFY_MAX_OPERATIONS)
         .min(queued_assets)
 }
@@ -23375,6 +23797,211 @@ printf '%s\n' "$workspace" >> '{}'
                     .insert("owner_record_name".to_string(), json!("_shared-owner"));
             }
         }
+    }
+
+    struct PerPhotoFixture {
+        _tempdir: tempfile::TempDir,
+        config: MonitorConfig,
+        state_store: Arc<AssetStateStore>,
+        manifest: Arc<Mutex<Manifest>>,
+        summary: Arc<Mutex<MonitorScanSummary>>,
+    }
+
+    fn per_photo_fixture(asset_ids: &[&str]) -> PerPhotoFixture {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = MonitorConfig::new(
+            tempdir.path().join("download"),
+            tempdir.path().join("manifest.json"),
+            tempdir.path().join("heic"),
+        );
+        fs::create_dir_all(&config.download_root).unwrap();
+        config.auto_delete = true;
+        config.per_photo_delete = true;
+        config.per_photo_delete_coalesce_millis = 150;
+        let mut manifest = Manifest::new();
+        for asset_id in asset_ids {
+            manifest.upsert_trusted(upload_verified_delete_ready_record(
+                asset_id,
+                &config.download_root,
+            ));
+        }
+        manifest.save_atomic(&config.manifest_path).unwrap();
+        let state_store = AssetStateStore::open_writer(
+            &config.manifest_path,
+            "per-photo",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        state_store.load_or_import().unwrap();
+        PerPhotoFixture {
+            _tempdir: tempdir,
+            config,
+            state_store: Arc::new(state_store),
+            manifest: Arc::new(Mutex::new(manifest)),
+            summary: Arc::new(Mutex::new(MonitorScanSummary::default())),
+        }
+    }
+
+    type DeleteCalls = Arc<Mutex<Vec<(Vec<String>, Option<usize>)>>>;
+
+    /// A fake delete that marks every requested asset Deleted except `hold`.
+    fn spawn_fake_deleter(
+        fixture: &PerPhotoFixture,
+        hold: &'static [&'static str],
+    ) -> (
+        mpsc::Sender<String>,
+        thread::JoinHandle<Vec<PerPhotoDeleteBatchRecord>>,
+        DeleteCalls,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        let calls: DeleteCalls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let deleter = PerPhotoDeleter {
+            config: fixture.config.clone(),
+            state_store: Arc::clone(&fixture.state_store),
+            manifest: Arc::clone(&fixture.manifest),
+            summary: Arc::clone(&fixture.summary),
+            receiver,
+            delete: Box::new(move |config, _store, manifest, summary, asset_ids| {
+                seen.lock()
+                    .unwrap()
+                    .push((asset_ids.to_vec(), config.delete_window_override));
+                for asset_id in asset_ids {
+                    if hold.contains(&asset_id.as_str()) {
+                        continue;
+                    }
+                    let mut record = manifest.get(asset_id)?.clone();
+                    record.state = State::Deleted;
+                    manifest.upsert_trusted(record);
+                    summary.originals_deleted += 1;
+                }
+                Ok(())
+            }),
+        };
+        (sender, thread::spawn(move || deleter.run()), calls)
+    }
+
+    #[test]
+    fn per_photo_deleter_coalesces_ready_photos_at_most_ten_per_request() {
+        let ids = (0..12).map(|i| format!("asset-{i:02}")).collect::<Vec<_>>();
+        let id_refs = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let fixture = per_photo_fixture(&id_refs);
+        for asset_id in &ids {
+            assert!(per_photo_delete_ready(
+                &fixture.manifest.lock().unwrap(),
+                asset_id
+            ));
+        }
+        let (sender, handle, calls) = spawn_fake_deleter(&fixture, &[]);
+        for asset_id in &ids {
+            sender.send(asset_id.clone()).unwrap();
+        }
+        drop(sender);
+        let history = handle.join().unwrap();
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|(batch, window)| batch.len() <= 10 && *window == Some(10))
+        );
+        assert_eq!(
+            calls.iter().map(|(batch, _)| batch.len()).sum::<usize>(),
+            12
+        );
+        assert_eq!(
+            history.iter().map(|record| record.deleted).sum::<usize>(),
+            12
+        );
+        assert_eq!(
+            history
+                .iter()
+                .map(|record| record.asset_ids.len())
+                .sum::<usize>(),
+            12
+        );
+        assert_eq!(fixture.summary.lock().unwrap().originals_deleted, 12);
+        let manifest = fixture.manifest.lock().unwrap();
+        assert!(
+            ids.iter()
+                .all(|id| manifest.get(id).unwrap().state == State::Deleted)
+        );
+    }
+
+    #[test]
+    fn per_photo_deleter_never_sends_a_photo_that_is_not_ready() {
+        let fixture = per_photo_fixture(&["ready", "not-ready"]);
+        {
+            let mut manifest = fixture.manifest.lock().unwrap();
+            let mut record = manifest.get("not-ready").unwrap().clone();
+            record
+                .proofs
+                .remove(crate::workflow::ICLOUDPD_LOCAL_MIRROR_PROOF);
+            manifest.upsert_trusted(record);
+            assert!(!per_photo_delete_ready(&manifest, "not-ready"));
+        }
+        let (sender, handle, calls) = spawn_fake_deleter(&fixture, &[]);
+        sender.send("ready".to_string()).unwrap();
+        sender.send("not-ready".to_string()).unwrap();
+        drop(sender);
+        handle.join().unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, vec!["ready".to_string()]);
+    }
+
+    #[test]
+    fn per_photo_deleter_backs_off_after_any_photo_not_confirmed_deleted() {
+        let fixture = per_photo_fixture(&["a", "b", "c"]);
+        let (sender, handle, calls) = spawn_fake_deleter(&fixture, &["a"]);
+        sender.send("a".to_string()).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        sender.send("b".to_string()).unwrap();
+        sender.send("c".to_string()).unwrap();
+        drop(sender);
+        let history = handle.join().unwrap();
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "later photos wait out the backoff"
+        );
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].deleted, 0);
+        let manifest = fixture.manifest.lock().unwrap();
+        assert_ne!(manifest.get("a").unwrap().state, State::Deleted);
+        assert_ne!(manifest.get("b").unwrap().state, State::Deleted);
+        assert_eq!(fixture.summary.lock().unwrap().originals_deleted, 0);
+    }
+
+    #[test]
+    fn per_photo_deleter_sends_each_photo_at_most_once_per_pool() {
+        let fixture = per_photo_fixture(&["a"]);
+        let (sender, handle, calls) = spawn_fake_deleter(&fixture, &[]);
+        sender.send("a".to_string()).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        sender.send("a".to_string()).unwrap();
+        drop(sender);
+        handle.join().unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn per_photo_settings_are_validated() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut config = MonitorConfig::new(
+            tempdir.path().join("download"),
+            tempdir.path().join("manifest.json"),
+            tempdir.path().join("heic"),
+        );
+        config.per_photo_delete = true;
+        config.auto_delete = false;
+        assert!(config.validate().is_err());
+        config.auto_delete = true;
+        config.per_photo_delete_max_batch = 11;
+        assert!(config.validate().is_err());
+        config.per_photo_delete_max_batch = 10;
+        config.per_photo_heic_pull = true;
+        config.mirror_wait_for_icloudpd_download = false;
+        assert!(config.validate().is_err());
     }
 
     fn upload_verified_delete_ready_record(asset_id: &str, raw_root: &Path) -> AssetRecord {

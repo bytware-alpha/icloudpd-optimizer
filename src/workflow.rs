@@ -1361,10 +1361,25 @@ pub fn verify_remote_readback<T: CloudKitUploadedHeicReadTransport>(
     session: &CloudKitDeleteSession,
     transport: &mut T,
 ) -> Result<(), WorkflowError> {
+    verify_remote_readback_into(manifest, asset_id, session, transport, None)
+}
+
+/// Readback that, with `sink`, also writes the hash-checked bytes there (the
+/// targeted per-photo HEIC pull). The proof is recorded only on a full match.
+pub fn verify_remote_readback_into<T: CloudKitUploadedHeicReadTransport>(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    session: &CloudKitDeleteSession,
+    transport: &mut T,
+    sink: Option<&mut std::fs::File>,
+) -> Result<(), WorkflowError> {
     let request = uploaded_heic_delete_request(manifest, asset_id)?;
-    let resolved = CloudKitUploadedHeicReadClient::new(&mut *transport)
-        .resolve_uploaded_heic_asset(session, &request)
-        .map_err(WorkflowError::RemoteReadback)?;
+    let mut client = CloudKitUploadedHeicReadClient::new(&mut *transport);
+    let resolved = match sink {
+        Some(sink) => client.resolve_uploaded_heic_asset_into(session, &request, sink),
+        None => client.resolve_uploaded_heic_asset(session, &request),
+    }
+    .map_err(WorkflowError::RemoteReadback)?;
     record_remote_readback(manifest, asset_id, &resolved)
 }
 
@@ -4800,6 +4815,19 @@ mod per_photo_lifecycle_tests {
                 size_bytes,
             })
         }
+
+        fn download_resource_into(
+            &mut self,
+            session: &CloudKitDeleteSession,
+            download_url: &url::Url,
+            expected_size_bytes: u64,
+            sink: &mut std::fs::File,
+        ) -> Result<CloudKitResourceDownload, UploadError> {
+            use std::io::Write;
+            let download = self.download_resource(session, download_url, expected_size_bytes)?;
+            sink.write_all(&self.bytes).unwrap();
+            Ok(download)
+        }
     }
 
     fn delete_session_json(scope: &str, zone: &str, owner: Option<&str>) -> String {
@@ -5155,6 +5183,136 @@ mod per_photo_lifecycle_tests {
             .unwrap();
         assert!(remote_readback_is_verified(&loaded, "good").unwrap());
         assert!(!remote_readback_is_verified(&loaded, "sibling").unwrap());
+    }
+
+    fn pull_fixture(
+        directory: &Path,
+        asset_id: &str,
+    ) -> (crate::monitor::MonitorConfig, Manifest, PathBuf) {
+        let mut config = readback_config(directory);
+        config.mirror_wait_for_icloudpd_download = true;
+        config.per_photo_heic_pull = true;
+        let library = config.download_root.join("PrimarySync");
+        std::fs::create_dir_all(&library).unwrap();
+        let mut manifest = uploaded_manifest(&[asset_id]);
+        let mut record = manifest.get(asset_id).unwrap().clone();
+        record.raw_path = library.join(format!("{asset_id}.DNG"));
+        manifest.upsert_trusted(record);
+        (config, manifest, library)
+    }
+
+    fn library_names(library: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(library)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn targeted_pull_writes_the_read_back_heic_where_icloudpd_would() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, manifest, library) = pull_fixture(directory.path(), "good");
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "good",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(outcome.completed);
+        assert_eq!(
+            transport.downloads, 1,
+            "one download serves readback and pull"
+        );
+        assert!(remote_readback_is_verified(&shared.lock().unwrap(), "good").unwrap());
+        assert_eq!(library_names(&library), vec!["good.HEIC".to_string()]);
+        assert_eq!(
+            std::fs::read(library.join("good.HEIC")).unwrap(),
+            heic_bytes()
+        );
+    }
+
+    #[test]
+    fn targeted_pull_with_mismatched_bytes_writes_nothing_and_records_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, manifest, library) = pull_fixture(directory.path(), "bad");
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        transport.bytes = b"tampered-heic-bytes-24b!".to_vec();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "bad",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(outcome.failed);
+        assert!(!remote_readback_is_verified(&shared.lock().unwrap(), "bad").unwrap());
+        assert!(
+            library_names(&library).is_empty(),
+            "no file and no temp left"
+        );
+    }
+
+    #[test]
+    fn targeted_pull_never_touches_an_existing_icloudpd_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, manifest, library) = pull_fixture(directory.path(), "seen");
+        std::fs::write(library.join("seen.HEIC"), b"icloudpd-already-wrote-it").unwrap();
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "seen",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(outcome.completed);
+        assert_eq!(library_names(&library), vec!["seen.HEIC".to_string()]);
+        assert_eq!(
+            std::fs::read(library.join("seen.HEIC")).unwrap(),
+            b"icloudpd-already-wrote-it"
+        );
+    }
+
+    #[test]
+    fn targeted_pull_is_off_unless_configured() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut config, manifest, library) = pull_fixture(directory.path(), "off");
+        config.per_photo_heic_pull = false;
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "off",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(library_names(&library).is_empty());
     }
 
     #[test]

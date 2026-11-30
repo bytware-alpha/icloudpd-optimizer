@@ -46,8 +46,8 @@ check "authorized original-delete API" 'batch: &crate::delete_authority::Authori
 check "unchecked senders private" 'pub(\(crate\))? fn (send_delete_batch|delete_single_record)_' 'NONE' 0
 # Tokens are only built in their modules.
 check "tokens built only in their modules" '(DeleteAuthorized|AuthorizedDeleteBatch|MirrorOnNas|RemoteHeicLive|LiveWitnesses|UploadedHeicDeleteTarget) \{' 'src/delete_authority\.rs|src/upload\.rs|src/monitor\.rs' any
-# struct, impl, and the single constructor in prevalidate_approved_original_delete.
-check "PrevalidatedDelete built only in workflow" 'PrevalidatedDelete \{$' 'src/workflow\.rs' 3
+# The single constructor, in prevalidate_approved_original_delete.
+check "PrevalidatedDelete built only in workflow" ':[0-9]+:\s*(Ok\()?PrevalidatedDelete \{$|= PrevalidatedDelete \{$' 'src/workflow\.rs' 1
 check "AuthorizedDeleteBatch::new callers" 'AuthorizedDeleteBatch::new\(' 'src/monitor\.rs|src/cli\.rs' 2
 check "DeleteAuthorized::authorize callers" 'DeleteAuthorized::authorize\(' 'src/monitor\.rs|src/cli\.rs' 2
 check "uploaded-HEIC target from hash-resolved record" 'from_hash_resolved_uploaded_heic\(' 'src/upload\.rs|src/legacy_upload_migration/apply\.rs' 2

@@ -1580,6 +1580,21 @@ pub trait CloudKitUploadedHeicReadTransport {
         download_url: &Url,
         expected_size_bytes: u64,
     ) -> Result<CloudKitResourceDownload, UploadError>;
+
+    /// Same download, also writing every byte to `sink` (a create-new temp
+    /// file the caller owns). The hash covers exactly the bytes written.
+    /// Transports that cannot write a copy refuse, so nothing is pulled.
+    fn download_resource_into(
+        &mut self,
+        _session: &CloudKitDeleteSession,
+        _download_url: &Url,
+        _expected_size_bytes: u64,
+        _sink: &mut File,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
+        Err(UploadError::InvalidCloudKitDeleteRequest(
+            "this transport cannot write a targeted HEIC pull",
+        ))
+    }
 }
 
 impl<T: CloudKitUploadedHeicReadTransport + ?Sized> CloudKitUploadedHeicReadTransport for &mut T {
@@ -1599,6 +1614,16 @@ impl<T: CloudKitUploadedHeicReadTransport + ?Sized> CloudKitUploadedHeicReadTran
     ) -> Result<CloudKitResourceDownload, UploadError> {
         (**self).download_resource(session, download_url, expected_size_bytes)
     }
+
+    fn download_resource_into(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+        sink: &mut File,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
+        (**self).download_resource_into(session, download_url, expected_size_bytes, sink)
+    }
 }
 
 pub struct CloudKitUploadedHeicReadClient<T> {
@@ -1612,6 +1637,23 @@ impl<T> CloudKitUploadedHeicReadClient<T> {
 }
 
 impl<T: CloudKitUploadedHeicReadTransport> CloudKitUploadedHeicReadClient<T> {
+    /// Readback that also writes the downloaded bytes to `sink`. Succeeds only
+    /// if the bytes hash to the uploaded HEIC's SHA-256 and size.
+    pub fn resolve_uploaded_heic_asset_into(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        request: &CloudKitUploadedHeicResolveRequest,
+        sink: &mut File,
+    ) -> Result<CloudKitUploadedHeicAsset, UploadError> {
+        resolve_uploaded_heic_asset_with_transport_into(
+            &mut self.transport,
+            session,
+            request,
+            UploadedHeicInitialStateMode::RequireActive,
+            Some(sink),
+        )
+    }
+
     pub fn resolve_uploaded_heic_asset(
         &mut self,
         session: &CloudKitDeleteSession,
@@ -1698,6 +1740,16 @@ fn resolve_uploaded_heic_asset_with_transport<T: CloudKitUploadedHeicReadTranspo
     request: &CloudKitUploadedHeicResolveRequest,
     mode: UploadedHeicInitialStateMode,
 ) -> Result<CloudKitUploadedHeicAsset, UploadError> {
+    resolve_uploaded_heic_asset_with_transport_into(transport, session, request, mode, None)
+}
+
+fn resolve_uploaded_heic_asset_with_transport_into<T: CloudKitUploadedHeicReadTransport>(
+    transport: &mut T,
+    session: &CloudKitDeleteSession,
+    request: &CloudKitUploadedHeicResolveRequest,
+    mode: UploadedHeicInitialStateMode,
+    sink: Option<&mut File>,
+) -> Result<CloudKitUploadedHeicAsset, UploadError> {
     validate_uploaded_heic_resolve_request(request)?;
     let destination = CloudKitLibraryDestination {
         database_scope: request.database_scope,
@@ -1745,8 +1797,15 @@ fn resolve_uploaded_heic_asset_with_transport<T: CloudKitUploadedHeicReadTranspo
         request,
         &asset.owner_record_name,
     )?;
-    let download =
-        transport.download_resource(session, &download_url, request.expected_size_bytes)?;
+    let download = match sink {
+        Some(sink) => transport.download_resource_into(
+            session,
+            &download_url,
+            request.expected_size_bytes,
+            sink,
+        )?,
+        None => transport.download_resource(session, &download_url, request.expected_size_bytes)?,
+    };
     if download.sha256 != request.expected_heic_sha256 {
         return Err(UploadError::CloudKitUploadedHeicDownloadHashMismatch {
             expected: request.expected_heic_sha256.clone(),
@@ -2640,6 +2699,16 @@ impl ReqwestCloudKitTransport {
         download_url: &Url,
         expected_size_bytes: u64,
     ) -> Result<CloudKitResourceDownload, UploadError> {
+        self.download_resource_tee(session, download_url, expected_size_bytes, None)
+    }
+
+    fn download_resource_tee(
+        &self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+        mut sink: Option<&mut File>,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
         validate_cloudkit_resource_download_url(download_url)?;
         session.validate()?;
         let mut response = self
@@ -2685,6 +2754,14 @@ impl ReqwestCloudKitTransport {
                     actual: size_bytes,
                 });
             }
+            if let Some(sink) = sink.as_deref_mut() {
+                sink.write_all(&buffer[..bytes_read]).map_err(|source| {
+                    UploadError::ReadUploadResponse {
+                        operation: "resource_download_write",
+                        source,
+                    }
+                })?;
+            }
             hasher.update(&buffer[..bytes_read]);
         }
         if size_bytes != expected_size_bytes {
@@ -2692,6 +2769,13 @@ impl ReqwestCloudKitTransport {
                 expected: expected_size_bytes,
                 actual: size_bytes,
             });
+        }
+        if let Some(sink) = sink {
+            sink.sync_all()
+                .map_err(|source| UploadError::ReadUploadResponse {
+                    operation: "resource_download_sync",
+                    source,
+                })?;
         }
         Ok(CloudKitResourceDownload {
             sha256: format!("{:x}", hasher.finalize()),
@@ -2973,6 +3057,17 @@ impl CloudKitUploadedHeicReadTransport for ReqwestCloudKitReadTransport {
     ) -> Result<CloudKitResourceDownload, UploadError> {
         self.transport
             .download_resource(session, download_url, expected_size_bytes)
+    }
+
+    fn download_resource_into(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+        sink: &mut File,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
+        self.transport
+            .download_resource_tee(session, download_url, expected_size_bytes, Some(sink))
     }
 }
 
