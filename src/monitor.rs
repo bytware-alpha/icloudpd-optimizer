@@ -5480,6 +5480,7 @@ fn run_rolling_asset_local_mirror(
         request,
     ) {
         Ok(proof) => {
+            clear_local_mirror_mismatch_strikes(asset_id);
             let mut manifest = lock_shared(manifest, "rolling lifecycle manifest")?;
             let mut summary = lock_shared(summary, "rolling lifecycle summary")?;
             record_rolling_asset_local_mirror_proof(
@@ -5512,11 +5513,70 @@ fn run_rolling_asset_local_mirror(
                     "mode": "rolling_asset_queue",
                 }),
             );
+            if is_local_mirror_hash_mismatch(&message)
+                && note_local_mirror_mismatch_strike(asset_id) >= LOCAL_MIRROR_MISMATCH_HOLD_STRIKES
+            {
+                let mut manifest = lock_shared(manifest, "rolling lifecycle manifest")?;
+                let mut summary = lock_shared(summary, "rolling lifecycle summary")?;
+                let previous = manifest.get(asset_id)?.clone();
+                hold_single_asset_for_review(&mut manifest, asset_id, "local_mirror", &message)?;
+                persist_asset_record(
+                    state_store,
+                    &mut manifest,
+                    previous,
+                    asset_id,
+                    summary.started_unix_seconds,
+                    "single_asset_hold",
+                )?;
+                clear_local_mirror_mismatch_strikes(asset_id);
+                summary.needs_review_records = summary.needs_review_records.saturating_add(1);
+                log_monitor_event(
+                    "single_asset_held_for_review",
+                    scan_started,
+                    json!({
+                        "asset_id": asset_id,
+                        "stage": "local_mirror",
+                        "reason": message,
+                    }),
+                );
+                record_monitor_failure(&mut summary, error);
+                return Ok(RollingAssetStepOutcome::failed(false));
+            }
             let mut summary = lock_shared(summary, "rolling lifecycle summary")?;
             record_monitor_failure(&mut summary, error);
             Ok(RollingAssetStepOutcome::failed(false))
         }
     }
+}
+
+/// A NAS mirror whose hash keeps disagreeing with the uploaded HEIC is held
+/// for review after this many consecutive mismatches in one process (a
+/// single mismatch can be a file iCloudPD is still writing).
+const LOCAL_MIRROR_MISMATCH_HOLD_STRIKES: u32 = 3;
+
+fn local_mirror_mismatch_strikes() -> &'static Mutex<BTreeMap<String, u32>> {
+    static STRIKES: std::sync::OnceLock<Mutex<BTreeMap<String, u32>>> = std::sync::OnceLock::new();
+    STRIKES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn is_local_mirror_hash_mismatch(message: &str) -> bool {
+    message.contains("iCloudPD local mirror field") && message.contains(" mismatch: expected ")
+}
+
+fn note_local_mirror_mismatch_strike(asset_id: &str) -> u32 {
+    let mut strikes = local_mirror_mismatch_strikes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let count = strikes.entry(asset_id.to_string()).or_insert(0);
+    *count = count.saturating_add(1);
+    *count
+}
+
+fn clear_local_mirror_mismatch_strikes(asset_id: &str) {
+    local_mirror_mismatch_strikes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(asset_id);
 }
 
 fn rolling_asset_local_mirror_request(
@@ -6717,6 +6777,7 @@ fn original_asset_resolve_batch_finished_fields(
         "no_action": reconciliation.applied.no_action,
         "needs_review": reconciliation.applied.needs_review,
         "deferred": reconciliation.deferred,
+        "held_for_review": reconciliation.held_asset_ids,
         "unresolved": unresolved,
         "unresolved_asset_ids": unresolved_asset_ids,
         "wall_time_seconds": wall_time_seconds,
@@ -14076,6 +14137,9 @@ fn record_monitor_failure(summary: &mut MonitorScanSummary, error: impl ToString
 struct OriginalAssetResolutionMonitorSummary {
     applied: OriginalAssetResolutionBatchSummary,
     deferred: u64,
+    /// Photos that failed a check of their own and were held for review, so
+    /// the rest of the batch could still be applied.
+    held_asset_ids: Vec<String>,
 }
 
 impl OriginalAssetResolutionMonitorSummary {
@@ -14083,7 +14147,37 @@ impl OriginalAssetResolutionMonitorSummary {
         self.applied.exact_original > 0
             || self.applied.no_action > 0
             || self.applied.needs_review > 0
+            || !self.held_asset_ids.is_empty()
     }
+}
+
+/// Proof recorded on a photo that failed one of its own checks and was held
+/// for review (terminal `needs_review`: it is never deleted, and it no longer
+/// blocks the other photos in its lane).
+pub(crate) const SINGLE_ASSET_HOLD_PROOF_NAME: &str = "single_asset_check_hold";
+
+/// Hold one photo for review after a check on that photo alone failed. The
+/// photo moves to `failed` with the reason and then to terminal
+/// `needs_review`. Fails (and so fails the caller closed) if the photo is
+/// already terminal or carries a reserved proof.
+fn hold_single_asset_for_review(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    stage: &str,
+    reason: &str,
+) -> Result<(), MonitorError> {
+    manifest.record_failure(asset_id, stage, reason)?;
+    manifest.terminalize_failed_with_proof(
+        asset_id,
+        SINGLE_ASSET_HOLD_PROOF_NAME,
+        json!({
+            "schema_version": 1,
+            "stage": stage,
+            "reason": reason,
+            "held_at_unix_seconds": current_unix_seconds(),
+        }),
+    )?;
+    Ok(())
 }
 
 fn record_original_asset_batch_outcome(
@@ -14112,13 +14206,59 @@ fn record_original_asset_batch_outcome(
             ..Default::default()
         });
     }
-    let applied = manifest.apply_original_asset_resolution_batch(OriginalAssetResolutionBatch {
-        targets: targets.to_vec(),
-        destination: destination.clone(),
-        inventory,
-        observed_at_unix_seconds,
-        resolutions: outcome.resolutions,
-    })?;
+    // One photo failing its own check must not block the rest: hold that photo
+    // alone for review and apply the batch again without it. The batch apply
+    // is atomic (nothing changes on error), and every remaining photo is
+    // still fully validated. Batch-wide errors still fail the whole batch.
+    let mut remaining_targets = targets.to_vec();
+    let mut remaining_resolutions = outcome.resolutions;
+    let mut held_asset_ids = Vec::new();
+    let applied = loop {
+        if remaining_targets.is_empty() {
+            return Ok(OriginalAssetResolutionMonitorSummary {
+                held_asset_ids,
+                ..Default::default()
+            });
+        }
+        match manifest.apply_original_asset_resolution_batch(OriginalAssetResolutionBatch {
+            targets: remaining_targets.clone(),
+            destination: destination.clone(),
+            inventory: inventory.clone(),
+            observed_at_unix_seconds,
+            resolutions: remaining_resolutions.clone(),
+        }) {
+            Ok(applied) => break applied,
+            Err(error) => {
+                let Some(asset_id) = error
+                    .single_asset_id()
+                    .filter(|id| remaining_targets.iter().any(|t| t.asset_id == *id))
+                    .map(str::to_string)
+                else {
+                    return Err(error.into());
+                };
+                let reason = error.to_string();
+                hold_single_asset_for_review(
+                    manifest,
+                    &asset_id,
+                    "original_asset_resolve",
+                    &reason,
+                )?;
+                log_monitor_event(
+                    "single_asset_held_for_review",
+                    summary.started_unix_seconds,
+                    json!({
+                        "asset_id": asset_id,
+                        "stage": "original_asset_resolve",
+                        "reason": reason,
+                    }),
+                );
+                summary.needs_review_records = summary.needs_review_records.saturating_add(1);
+                remaining_targets.retain(|target| target.asset_id != asset_id);
+                remaining_resolutions.remove(&asset_id);
+                held_asset_ids.push(asset_id);
+            }
+        }
+    };
     summary.originals_resolved = summary
         .originals_resolved
         .saturating_add(applied.summary.exact_original);
@@ -14131,6 +14271,7 @@ fn record_original_asset_batch_outcome(
     Ok(OriginalAssetResolutionMonitorSummary {
         applied: applied.summary,
         deferred: 0,
+        held_asset_ids,
     })
 }
 
@@ -22970,6 +23111,263 @@ printf '%s\n' "$workspace" >> '{}'
         }
     }
 
+    fn single_hold_batch(
+        asset_ids: &[&str],
+        resolver_version: &str,
+    ) -> (
+        Vec<CloudKitOriginalAssetResolveTarget>,
+        CloudKitOriginalAssetBatchResolveOutcome,
+    ) {
+        let targets = asset_ids
+            .iter()
+            .map(|asset_id| CloudKitOriginalAssetResolveTarget {
+                asset_id: asset_id.to_string(),
+                raw_size_bytes: 9,
+                source_captured_unix_seconds: 1_700_000_000,
+                capture_tolerance_seconds: 2,
+                filename: format!("{asset_id}.DNG"),
+                matched_raw_sha256: "ab".repeat(32),
+                replacement_candidate: None,
+            })
+            .collect::<Vec<_>>();
+        let outcome = CloudKitOriginalAssetBatchResolveOutcome {
+            resolutions: asset_ids
+                .iter()
+                .map(|asset_id| {
+                    (
+                        asset_id.to_string(),
+                        crate::upload::CloudKitOriginalAssetResolution {
+                            observations: Default::default(),
+                            disposition:
+                                crate::upload::CloudKitOriginalAssetResolveDisposition::NoDateCandidate,
+                        },
+                    )
+                })
+                .collect(),
+            inventory: Some(crate::upload::CloudKitOriginalAssetInventoryFingerprint {
+                resolver_version: resolver_version.to_string(),
+                sha256: "cd".repeat(32),
+                records_scanned: 1,
+            }),
+        };
+        (targets, outcome)
+    }
+
+    fn broken_source_record(asset_id: &str) -> AssetRecord {
+        let mut record = failed_original_asset_resolve_record(asset_id, "1800000000.000000000Z");
+        // Break this photo's own source proofs only.
+        record.proofs.remove("source_age");
+        record
+    }
+
+    #[test]
+    fn repeated_mirror_hash_mismatch_strikes_are_counted_per_photo() {
+        let message = "icloudpd-optimizer failed: exited with exit status: 1: local mirror failed: \
+            iCloudPD local mirror field uploaded_heic_sha256 mismatch: expected aa, got bb";
+        assert!(is_local_mirror_hash_mismatch(message));
+        assert!(!is_local_mirror_hash_mismatch("local mirror timed out"));
+        let id = "asset-strike-test";
+        clear_local_mirror_mismatch_strikes(id);
+        assert_eq!(note_local_mirror_mismatch_strike(id), 1);
+        assert_eq!(note_local_mirror_mismatch_strike("asset-strike-other"), 1);
+        assert_eq!(note_local_mirror_mismatch_strike(id), 2);
+        assert_eq!(
+            note_local_mirror_mismatch_strike(id),
+            LOCAL_MIRROR_MISMATCH_HOLD_STRIKES
+        );
+        clear_local_mirror_mismatch_strikes(id);
+        assert_eq!(note_local_mirror_mismatch_strike(id), 1);
+        clear_local_mirror_mismatch_strikes(id);
+        clear_local_mirror_mismatch_strikes("asset-strike-other");
+    }
+
+    #[test]
+    fn upload_verified_photo_held_for_mirror_mismatch_is_never_a_delete_candidate() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(lifecycle_record("asset-mirror-bad", State::UploadVerified));
+        hold_single_asset_for_review(
+            &mut manifest,
+            "asset-mirror-bad",
+            "local_mirror",
+            "iCloudPD local mirror field uploaded_heic_sha256 mismatch: expected aa, got bb",
+        )
+        .expect("an upload-verified photo can be held");
+        let record = manifest.get("asset-mirror-bad").unwrap();
+        assert_eq!(record.state, State::NeedsReview);
+        assert!(record.proofs.contains_key(SINGLE_ASSET_HOLD_PROOF_NAME));
+        assert!(!per_photo_delete_ready(&manifest, "asset-mirror-bad"));
+        assert!(!is_upload_verified_delete_candidate(&manifest, record));
+        assert!(!held_delete_candidates(&manifest).contains(&"asset-mirror-bad".to_string()));
+        // Holding twice fails closed instead of rewriting a terminal record.
+        assert!(
+            hold_single_asset_for_review(&mut manifest, "asset-mirror-bad", "local_mirror", "x")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn held_photo_survives_a_state_store_round_trip_and_stays_held() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(broken_source_record("asset-bad"));
+        manifest.upsert(failed_original_asset_resolve_record(
+            "asset-good",
+            "1800000000.000000000Z",
+        ));
+        let (targets, outcome) = single_hold_batch(
+            &["asset-bad", "asset-good"],
+            crate::upload::CLOUDKIT_ORIGINAL_ASSET_RESOLVER_VERSION,
+        );
+        let mut summary = MonitorScanSummary::default();
+        record_original_asset_batch_outcome(
+            &mut manifest,
+            &targets,
+            &test_delete_session().zone,
+            outcome,
+            1_800_000_000,
+            &mut summary,
+        )
+        .unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let state_store = AssetStateStore::open_writer(
+            store_dir.path().join("state.json"),
+            "single-hold-test",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        checkpoint_manifest_state(&state_store, &manifest).unwrap();
+        let reloaded = state_store.load_or_import().unwrap();
+        let bad = reloaded.get("asset-bad").unwrap();
+        assert_eq!(bad.state, State::NeedsReview);
+        assert!(bad.proofs.contains_key(SINGLE_ASSET_HOLD_PROOF_NAME));
+        assert!(!per_photo_delete_ready(&reloaded, "asset-bad"));
+        assert_eq!(reloaded.get("asset-good").unwrap().state, State::NoAction);
+    }
+
+    #[test]
+    fn one_photo_failing_its_own_check_is_held_alone_and_the_rest_proceed() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(failed_original_asset_resolve_record(
+            "asset-good-1",
+            "1800000000.000000000Z",
+        ));
+        manifest.upsert(broken_source_record("asset-bad"));
+        manifest.upsert(failed_original_asset_resolve_record(
+            "asset-good-2",
+            "1800000000.000000000Z",
+        ));
+        let (targets, outcome) = single_hold_batch(
+            &["asset-bad", "asset-good-1", "asset-good-2"],
+            crate::upload::CLOUDKIT_ORIGINAL_ASSET_RESOLVER_VERSION,
+        );
+        let mut summary = MonitorScanSummary::default();
+        let destination = test_delete_session().zone;
+
+        let resolution = record_original_asset_batch_outcome(
+            &mut manifest,
+            &targets,
+            &destination,
+            outcome,
+            1_800_000_000,
+            &mut summary,
+        )
+        .expect("one bad photo must not fail the batch");
+
+        assert!(resolution.manifest_changed());
+        assert_eq!(resolution.held_asset_ids, vec!["asset-bad".to_string()]);
+        let bad = manifest.get("asset-bad").unwrap();
+        assert_eq!(bad.state, State::NeedsReview);
+        assert!(bad.state.is_terminal());
+        assert!(bad.proofs.contains_key(SINGLE_ASSET_HOLD_PROOF_NAME));
+        assert!(!bad.proofs.contains_key("original_asset_resolution"));
+        assert!(!bad.proofs.contains_key("original_asset"));
+        assert_eq!(bad.failures.last().unwrap().stage, "original_asset_resolve");
+        // The held photo can never reach a delete: not a per-photo delete
+        // candidate, not a held-delete candidate, and terminal.
+        assert!(!per_photo_delete_ready(&manifest, "asset-bad"));
+        assert!(!held_delete_candidates(&manifest).contains(&"asset-bad".to_string()));
+        assert!(manifest.record_failure("asset-bad", "x", "y").is_err());
+        for good in ["asset-good-1", "asset-good-2"] {
+            let record = manifest.get(good).unwrap();
+            assert_eq!(record.state, State::NoAction, "{good} should proceed");
+            assert!(record.proofs.contains_key("original_asset_resolution"));
+            assert!(!record.proofs.contains_key(SINGLE_ASSET_HOLD_PROOF_NAME));
+        }
+        assert_eq!(summary.no_action_records, 2);
+        assert_eq!(summary.needs_review_records, 1);
+        assert_eq!(summary.failures, 0);
+    }
+
+    #[test]
+    fn every_photo_failing_its_own_check_is_held_and_nothing_else_changes() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(broken_source_record("asset-bad-1"));
+        manifest.upsert(broken_source_record("asset-bad-2"));
+        let (targets, outcome) = single_hold_batch(
+            &["asset-bad-1", "asset-bad-2"],
+            crate::upload::CLOUDKIT_ORIGINAL_ASSET_RESOLVER_VERSION,
+        );
+        let mut summary = MonitorScanSummary::default();
+        let destination = test_delete_session().zone;
+
+        let resolution = record_original_asset_batch_outcome(
+            &mut manifest,
+            &targets,
+            &destination,
+            outcome,
+            1_800_000_000,
+            &mut summary,
+        )
+        .expect("held photos are not a lane failure");
+
+        assert_eq!(resolution.held_asset_ids.len(), 2);
+        for bad in ["asset-bad-1", "asset-bad-2"] {
+            let record = manifest.get(bad).unwrap();
+            assert_eq!(record.state, State::NeedsReview);
+            assert!(!per_photo_delete_ready(&manifest, bad));
+        }
+    }
+
+    #[test]
+    fn batch_wide_resolution_errors_still_fail_closed_without_holding_anyone() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(failed_original_asset_resolve_record(
+            "asset-good",
+            "1800000000.000000000Z",
+        ));
+        manifest.upsert(broken_source_record("asset-bad"));
+        let before = manifest.clone();
+        let (targets, outcome) =
+            single_hold_batch(&["asset-good", "asset-bad"], "unknown-resolver");
+        let mut summary = MonitorScanSummary::default();
+        let destination = test_delete_session().zone;
+
+        let error = record_original_asset_batch_outcome(
+            &mut manifest,
+            &targets,
+            &destination,
+            outcome,
+            1_800_000_000,
+            &mut summary,
+        )
+        .err()
+        .expect("an invalid inventory fails the whole batch");
+
+        assert!(error.to_string().contains("inventory"));
+        for asset_id in ["asset-good", "asset-bad"] {
+            assert_eq!(
+                manifest.get(asset_id).unwrap().state,
+                before.get(asset_id).unwrap().state
+            );
+            assert!(
+                !manifest
+                    .get(asset_id)
+                    .unwrap()
+                    .proofs
+                    .contains_key(SINGLE_ASSET_HOLD_PROOF_NAME)
+            );
+        }
+    }
+
     #[test]
     fn original_asset_batch_outcome_keeps_non_exact_reconciliation_outcomes_terminal() {
         let mut manifest = Manifest::new();
@@ -23157,6 +23555,7 @@ printf '%s\n' "$workspace" >> '{}'
                 needs_review: 3,
             },
             deferred: 0,
+            held_asset_ids: Vec::new(),
         };
         let exact = original_asset_resolve_batch_finished_fields(
             6,

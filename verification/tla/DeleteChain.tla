@@ -15,7 +15,9 @@
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Assets, Lanes, LaneOf, Cap, MaxRetry, MaxCrash
+CONSTANTS Assets, Lanes, LaneOf, Cap, MaxRetry, MaxCrash,
+          Bad,        \* assets whose own source check fails at resolve time
+          BlockOnBad  \* TRUE models the old behavior: one bad asset fails the whole batch
 
 Checks == {"raw", "heic", "readback", "mirror", "zone", "age"}
 \* Order in which the pipeline establishes the checks.
@@ -86,11 +88,26 @@ CheckPass(a) ==
   LET c == Next(chk[a]) IN
   /\ st[a] = "pipeline"
   /\ chk[a] # Checks
+  /\ c # "raw"   \* the RAW/source check is established by the batched Resolve below
   /\ (c = "mirror") => mirror[a] >= 1
   /\ chk' = [chk EXCEPT ![a] = @ \cup {c}]
   /\ heicLive' = IF c = "readback" THEN [heicLive EXCEPT ![a] = TRUE] ELSE heicLive
   /\ st' = IF chk'[a] = Checks THEN [st EXCEPT ![a] = "ready"] ELSE st
   /\ UNCHANGED <<icloud, mirror, nasRaw, batch, sent, backoff, retries, counted, wrongSubmit, atDelete, crashes>>
+
+\* Batched original-asset resolution for one lane: every pending asset of the
+\* lane is resolved together. An asset whose own source check fails (Bad) is
+\* held for review alone (flagged) and the rest establish their RAW check in
+\* the same step. With BlockOnBad (the old code) any bad asset fails the whole
+\* batch and nothing in it moves.
+Pending(l) == {a \in Assets : LaneOf[a] = l /\ st[a] = "pipeline" /\ chk[a] = {}}
+Resolve(l) ==
+  LET S == Pending(l) IN
+  /\ S # {}
+  /\ ~(BlockOnBad /\ (S \cap Bad) # {})
+  /\ st' = [a \in Assets |-> IF a \in S \cap Bad THEN "flagged" ELSE st[a]]
+  /\ chk' = [a \in Assets |-> IF a \in S \ Bad THEN chk[a] \cup {"raw"} ELSE chk[a]]
+  /\ UNCHANGED <<icloud, heicLive, mirror, nasRaw, batch, sent, backoff, retries, counted, wrongSubmit, atDelete, crashes>>
 
 \* Any check can fail (or be unclear): the asset is held for review, never deleted.
 CheckFail(a) ==
@@ -218,6 +235,7 @@ NextStep ==
   \/ \E a \in Assets : CheckPass(a) \/ CheckFail(a) \/ TargetedPull(a) \/ CatchUpMirror(a)
                        \/ Reconcile(a) \/ ReconcileLookupFails(a)
                        \/ MirrorVanishes(a) \/ HeicVanishes(a)
+  \/ \E l \in Lanes : Resolve(l)
   \/ \E l \in Lanes : \E S \in SUBSET Assets : Coalesce(l, S)
   \/ \E l \in Lanes : \E E \in SUBSET Assets : Send(l, E)
   \/ \E l \in Lanes : \E t \in BOOLEAN : Response(l, t)
@@ -230,7 +248,7 @@ NextStep ==
 \* for safety, only for liveness (strong fairness on a successful readback).
 Fairness ==
   /\ \A a \in Assets : WF_vars(CheckPass(a)) /\ WF_vars(TargetedPull(a)) /\ SF_vars(Reconcile(a))
-  /\ \A l \in Lanes : WF_vars(EndBackoff(l))
+  /\ \A l \in Lanes : WF_vars(EndBackoff(l)) /\ WF_vars(Resolve(l))
                       /\ WF_vars(\E S \in SUBSET Assets : Coalesce(l, S))
                       /\ WF_vars(\E E \in SUBSET Assets : Send(l, E))
                       /\ WF_vars(\E t \in BOOLEAN : Response(l, t))
@@ -256,12 +274,20 @@ BatchOK == \A l \in Lanes : Cardinality(batch[l]) <= Cap /\ \A a \in batch[l] : 
 \* 7. "deleted" in our records means deleted in iCloud.
 RecordsTruthful == \A a \in Assets : st[a] = "deleted" => icloud[a] = "deleted"
 
+\* 8. An asset that failed its own check is never deleted and never counted.
+BadNeverDeleted == \A a \in Bad : icloud[a] = "live" /\ st[a] # "deleted" /\ counted[a] = 0
+
 Safety == TypeOK /\ NoDeleteWithoutChain /\ NoDoubleDelete /\ NoLostAsset
           /\ CountOnlyConfirmed /\ NoNasDuplicate /\ BatchOK /\ RecordsTruthful
+          /\ BadNeverDeleted
 
 \* Liveness: every hold is eventually resolved: confirmed deleted, released
 \* for a retry, or flagged for review.
 HoldsResolve == \A a \in Assets : (st[a] = "held") ~> (st[a] \in {"deleted", "ready", "flagged"})
+\* One stuck asset never blocks the others: every good asset waiting on
+\* resolution gets past it (fails with BlockOnBad = TRUE).
+BadDoesNotBlock == \A a \in Assets \ Bad :
+  (st[a] = "pipeline" /\ chk[a] = {}) ~> (chk[a] # {} \/ st[a] # "pipeline")
 \* And a deleted-in-iCloud original is eventually recorded and counted.
 DeletesRecorded == \A a \in Assets : (icloud[a] = "deleted") ~> (st[a] = "deleted" \/ st[a] = "flagged")
 =============================================================================

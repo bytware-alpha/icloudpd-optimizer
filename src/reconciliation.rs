@@ -191,6 +191,33 @@ pub enum OriginalAssetResolutionError {
     Json(#[from] serde_json::Error),
 }
 
+impl OriginalAssetResolutionError {
+    /// The one photo this error is about, when the failure is a check on that
+    /// photo alone (its source proofs, state, target or resolution proof).
+    /// Batch-wide failures (shape, inventory, destination, duplicate remote
+    /// records, transient outcomes, manifest/JSON errors) return `None`.
+    pub fn single_asset_id(&self) -> Option<&str> {
+        match self {
+            Self::InvalidTarget { asset_id, .. }
+            | Self::InvalidSource { asset_id, .. }
+            | Self::InvalidSourceState { asset_id, .. }
+            | Self::UnsupportedDisposition { asset_id }
+            | Self::MalformedExistingProof { asset_id, .. }
+            | Self::InvalidResolutionProof { asset_id, .. } => Some(asset_id),
+            Self::EmptyTargets
+            | Self::DuplicateTarget { .. }
+            | Self::TargetOutcomeSetMismatch
+            | Self::InvalidInventory { .. }
+            | Self::InvalidDestination { .. }
+            | Self::MissingObservedTime
+            | Self::IncompleteTransient { .. }
+            | Self::DuplicateOriginalRecord { .. }
+            | Self::Manifest(_)
+            | Self::Json(_) => None,
+        }
+    }
+}
+
 impl Manifest {
     pub fn apply_original_asset_resolution_batch(
         &mut self,
