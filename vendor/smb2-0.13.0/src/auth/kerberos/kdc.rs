@@ -825,7 +825,7 @@ mod tests {
                         continue;
                     }
                 };
-                let port = nas.example.test_addr().unwrap().port();
+                let port = tcp.local_addr().unwrap().port();
                 match UdpSocket::bind(format!("127.0.0.1:{port}")).await {
                     Ok(udp) => {
                         bound = Some((udp, tcp));
