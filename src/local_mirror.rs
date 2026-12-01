@@ -158,6 +158,135 @@ fn copy_missing_destination(request: &IcloudpdLocalMirrorRequest) -> Result<(), 
     result
 }
 
+/// A per-photo pull of one uploaded HEIC from iCloud into the exact path
+/// iCloudPD would download it to. Bytes go to a create-new temp file in the
+/// same directory; [`TargetedHeicPull::finish`] re-hashes the temp file and
+/// installs it without overwriting anything. Dropping it unfinished removes
+/// only its own temp file.
+#[derive(Debug)]
+pub struct TargetedHeicPull {
+    temp_path: PathBuf,
+    destination: PathBuf,
+    file: Option<File>,
+}
+
+/// Start a targeted pull. Refuses if anything already exists at `destination`.
+pub fn begin_targeted_heic_pull(destination: &Path) -> Result<TargetedHeicPull, LocalMirrorError> {
+    require_non_empty_path("icloudpd_download_path", destination)?;
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(LocalMirrorError::Io {
+                operation: "start targeted pull (destination exists)",
+                path: destination.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::AlreadyExists),
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(LocalMirrorError::Io {
+                operation: "read metadata",
+                path: destination.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or(LocalMirrorError::InvalidPath {
+            field: "icloudpd_download_path",
+            path: destination.to_path_buf(),
+            reason: "must include a parent directory",
+        })?;
+    let file_name = destination
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or(LocalMirrorError::InvalidPath {
+            field: "icloudpd_download_path",
+            path: destination.to_path_buf(),
+            reason: "must include a file name",
+        })?;
+    let temp_path = parent.join(format!(
+        ".{}.icloudpd-targeted-pull.{}.tmp",
+        file_name.to_string_lossy(),
+        Uuid::new_v4()
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|source| LocalMirrorError::Io {
+            operation: "create targeted pull temp file",
+            path: temp_path.clone(),
+            source,
+        })?;
+    Ok(TargetedHeicPull {
+        temp_path,
+        destination: destination.to_path_buf(),
+        file: Some(file),
+    })
+}
+
+impl TargetedHeicPull {
+    pub fn file(&mut self) -> &mut File {
+        self.file
+            .as_mut()
+            .expect("targeted pull file is open until finish")
+    }
+
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    /// Re-hash the pulled bytes, then install them without overwriting.
+    /// Returns true if this pull installed the file, false if an identical
+    /// file was already there (iCloudPD got there first). A different file
+    /// at the destination is an error and is left untouched.
+    pub fn finish(
+        mut self,
+        uploaded_heic_asset_id: &str,
+        expected_sha256: &str,
+        expected_size_bytes: u64,
+    ) -> Result<bool, LocalMirrorError> {
+        drop(self.file.take());
+        let temp_identity = inspect_regular_file("icloudpd_download_path", &self.temp_path)?;
+        require_identity(
+            "uploaded_heic_sha256",
+            "size_bytes",
+            expected_sha256,
+            expected_size_bytes,
+            &temp_identity,
+        )?;
+        let request = IcloudpdLocalMirrorRequest {
+            uploaded_heic_asset_id: uploaded_heic_asset_id.to_string(),
+            uploaded_heic_sha256: expected_sha256.to_string(),
+            uploaded_heic_path: self.temp_path.clone(),
+            size_bytes: expected_size_bytes,
+            icloudpd_download_path: self.destination.clone(),
+        };
+        let existed_before = fs::symlink_metadata(&self.destination).is_ok();
+        install_mirror_without_overwrite(&request, &self.temp_path)?;
+        let destination_identity =
+            inspect_regular_file("icloudpd_download_path", &self.destination)?;
+        require_identity(
+            "uploaded_heic_sha256",
+            "size_bytes",
+            expected_sha256,
+            expected_size_bytes,
+            &destination_identity,
+        )?;
+        Ok(!existed_before)
+    }
+}
+
+impl Drop for TargetedHeicPull {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        // Only ever our own uniquely named temp file.
+        let _ = fs::remove_file(&self.temp_path);
+    }
+}
+
 fn install_mirror_without_overwrite(
     request: &IcloudpdLocalMirrorRequest,
     temp_path: &Path,
@@ -427,6 +556,57 @@ pub enum LocalMirrorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn targeted_pull_installs_exact_bytes_and_leaves_no_temp() {
+        use std::io::Write;
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let destination = tempdir.path().join("asset-1.HEIC");
+        let bytes = b"heic-from-icloud";
+        let mut pull = begin_targeted_heic_pull(&destination).expect("pull starts");
+        pull.file().write_all(bytes).unwrap();
+        let installed = pull
+            .finish("asset-1", &sha_hex(bytes), bytes.len() as u64)
+            .expect("pull installs");
+        assert!(installed);
+        assert_eq!(fs::read(&destination).unwrap(), bytes);
+        let names = fs::read_dir(tempdir.path()).unwrap().count();
+        assert_eq!(names, 1, "only the installed HEIC remains");
+    }
+
+    #[test]
+    fn targeted_pull_refuses_an_existing_destination_and_never_overwrites() {
+        use std::io::Write;
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let destination = tempdir.path().join("asset-1.HEIC");
+        fs::write(&destination, b"already-here").unwrap();
+        assert!(begin_targeted_heic_pull(&destination).is_err());
+
+        let other = tempdir.path().join("asset-2.HEIC");
+        let mut pull = begin_targeted_heic_pull(&other).expect("pull starts");
+        pull.file().write_all(b"pulled").unwrap();
+        // iCloudPD writes a different file first: the pull must not replace it.
+        fs::write(&other, b"different").unwrap();
+        assert!(pull.finish("asset-2", &sha_hex(b"pulled"), 6).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"different");
+        assert_eq!(fs::read_dir(tempdir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn targeted_pull_with_wrong_bytes_installs_nothing() {
+        use std::io::Write;
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let destination = tempdir.path().join("asset-1.HEIC");
+        let mut pull = begin_targeted_heic_pull(&destination).expect("pull starts");
+        pull.file().write_all(b"truncated").unwrap();
+        assert!(pull.finish("asset-1", &sha_hex(b"expected"), 8).is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(tempdir.path()).unwrap().count(), 0);
+    }
 
     fn mirror_request(
         source_path: PathBuf,

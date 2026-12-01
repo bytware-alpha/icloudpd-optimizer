@@ -31,6 +31,78 @@ const MAX_UPLOAD_ERROR_DETAIL_CHARS: usize = 2048;
 const PRIMARY_SYNC_ZONE: &str = "PrimarySync";
 pub const CLOUDKIT_RECORDS_MODIFY_MAX_OPERATIONS: usize = 200;
 const SHARED_SYNC_ZONE_PREFIX: &str = "SharedSync-";
+
+/// The account's own identity, taken from its PrimarySync delete session: the
+/// dsid and the PrimarySync zone owner record (the account's user record).
+/// A SharedSync zone is reached through the private database only by the
+/// library owner, so private scope on a SharedSync zone is allowed only when
+/// the zone owner is this registered account and the session dsid matches.
+static OWN_ACCOUNT: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// Registers the account identity from a PrimarySync private delete session.
+/// Fails closed if the session is not PrimarySync/private, has no owner, or a
+/// different identity was already registered in this process.
+pub fn register_own_account_from_primary_session(path: &Path) -> Result<(), UploadError> {
+    let session = load_cloudkit_delete_session(path)?;
+    let owner = own_account_from_session(&session)?;
+    register_own_account(owner)?;
+    let _ = OWN_ACCOUNT_SESSION_PATH.set(path.to_path_buf());
+    Ok(())
+}
+
+/// Path of the session the own account was registered from, so child
+/// processes (which start with an empty registration) can register the same
+/// identity before validating an owned private SharedSync destination.
+static OWN_ACCOUNT_SESSION_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn own_account_session_path() -> Option<PathBuf> {
+    OWN_ACCOUNT_SESSION_PATH.get().cloned()
+}
+
+fn own_account_from_session(
+    session: &CloudKitDeleteSession,
+) -> Result<(String, String), UploadError> {
+    if session.database_scope != CloudKitDatabaseScope::Private
+        || session.zone.zone_name != PRIMARY_SYNC_ZONE
+    {
+        return Err(UploadError::InvalidSession(
+            "own-account session must be the private PrimarySync session".to_string(),
+        ));
+    }
+    let owner = session.zone.owner_record_name.clone().ok_or_else(|| {
+        UploadError::InvalidSession("own-account session needs owner_record_name".to_string())
+    })?;
+    Ok((session.dsid.clone(), owner))
+}
+
+fn register_own_account(identity: (String, String)) -> Result<(), UploadError> {
+    match OWN_ACCOUNT.get() {
+        Some(existing) if existing != &identity => Err(UploadError::InvalidSession(
+            "a different own-account identity is already registered".to_string(),
+        )),
+        Some(_) => Ok(()),
+        None => {
+            let _ = OWN_ACCOUNT.set(identity.clone());
+            if OWN_ACCOUNT.get() == Some(&identity) {
+                Ok(())
+            } else {
+                Err(UploadError::InvalidSession(
+                    "a different own-account identity is already registered".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// True only for a private-scope SharedSync zone owned by the registered account.
+pub(crate) fn owned_shared_sync_in_private_scope(destination: &CloudKitLibraryDestination) -> bool {
+    destination.database_scope == CloudKitDatabaseScope::Private
+        && destination.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+        && matches!(
+            (OWN_ACCOUNT.get(), destination.owner_record_name.as_deref()),
+            (Some((_, own)), Some(owner)) if own == owner
+        )
+}
 const DEFAULT_LOCAL_TIME_ZONE_ID: &str = "UTC";
 const DEFAULT_UPLOAD_STATUS_POLLS: usize = 120;
 const DEFAULT_UPLOAD_STATUS_POLL_DELAY: Duration = Duration::from_secs(1);
@@ -151,6 +223,15 @@ impl VerifiedUploadSource {
         })
     }
 
+    /// Photos dates the new asset from `lastModDate`. Send the original's
+    /// capture time instead of the HEIC's encode time.
+    pub fn with_capture_time(mut self, capture_unix_seconds: Option<u64>) -> Self {
+        if let Some(seconds) = capture_unix_seconds {
+            self.last_modified_millis = seconds.saturating_mul(1000);
+        }
+        self
+    }
+
     pub(crate) fn held_file(&self) -> Result<File, UploadError> {
         let mut file = self
             .file
@@ -231,6 +312,9 @@ pub struct UploadCookie {
 pub struct UploadSession {
     pub dsid: String,
     pub photosupload_url: Url,
+    /// Shared Library service, used only to move an uploaded PrimarySync
+    /// HEIC into an owned SharedSync zone.
+    pub sharedlibrary_url: Option<Url>,
     pub cookies: Vec<UploadCookie>,
     pub local_time_zone_id: String,
     pub time_zone_offset_minutes: i32,
@@ -259,6 +343,28 @@ impl CloudKitDeleteSession {
         let raw: RawCloudKitDeleteSession = serde_json::from_str(json)
             .map_err(|source| UploadError::DecodeSession { path: None, source })?;
         raw.validate()
+    }
+
+    /// Returns this account session addressed to `destination`.
+    ///
+    /// Authentication (cookies, DSID, service URL, query params) is
+    /// account-wide; the library zone is per request. Every lane derives its
+    /// zone-bound session from the one consolidated account session instead
+    /// of keeping its own snapshot file.
+    pub fn bound_to(&self, destination: &CloudKitLibraryDestination) -> Result<Self, UploadError> {
+        validate_library_destination(destination)?;
+        if owned_shared_sync_in_private_scope(destination)
+            && OWN_ACCOUNT.get().map(|(own_dsid, _)| own_dsid.as_str()) != Some(self.dsid.as_str())
+        {
+            return Err(UploadError::InvalidSession(
+                "SharedSync zones must use the shared CloudKit database scope".to_string(),
+            ));
+        }
+        let mut bound = self.clone();
+        bound.database_scope = destination.database_scope;
+        bound.zone = destination.clone();
+        bound.validate()?;
+        Ok(bound)
     }
 
     fn validate(&self) -> Result<(), UploadError> {
@@ -368,6 +474,32 @@ pub struct CloudKitDeleteOutcome {
     pub record_change_tag: String,
 }
 
+pub const CLOUDKIT_RECENTLY_DELETED_QUERY_RECORD_TYPE: &str =
+    "CPLAssetAndMasterDeletedByExpungedDate";
+
+/// Independent, read-only proof that a CPLAsset is present in Photos' Recently
+/// Deleted index.  The destination is retained so callers cannot accidentally
+/// use a proof from another CloudKit library or zone.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CloudKitRecentlyDeletedProof {
+    pub record_name: String,
+    pub record_change_tag: String,
+    pub database_scope: CloudKitDatabaseScope,
+    pub zone_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_record_name: Option<String>,
+    pub query_record_type: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloudKitRecentlyDeletedLookupResult {
+    pub confirmed: Vec<CloudKitRecentlyDeletedProof>,
+    /// Assets that were not independently proven.  This includes assets that
+    /// were absent from the fully scanned query and assets whose marker was
+    /// false or missing.
+    pub unconfirmed: Vec<CloudKitDeleteRequest>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CloudKitDeleteStateLookupResult {
     pub confirmed_deleted: Vec<CloudKitDeleteOutcome>,
@@ -437,6 +569,41 @@ pub struct CloudKitUploadedHeicAsset {
     pub initial_state_lookup_mode: CloudKitUploadedHeicInitialStateLookupMode,
     pub matched_heic_sha256: String,
     pub size_bytes: u64,
+}
+
+/// Our uploaded HEIC record, resolved by its SHA-256, ready to delete.
+#[derive(Debug)]
+pub struct UploadedHeicDeleteTarget {
+    request: CloudKitDeleteRequest,
+    resolved: CloudKitUploadedHeicAsset,
+}
+
+impl UploadedHeicDeleteTarget {
+    /// For crate code that already resolved our uploaded HEIC by hash (the
+    /// legacy migration). Grep-checked by `tools/check-delete-paths.sh`.
+    pub(crate) fn from_hash_resolved_uploaded_heic(
+        resolved: &CloudKitUploadedHeicAsset,
+        destination: &CloudKitLibraryDestination,
+    ) -> Self {
+        Self {
+            request: CloudKitDeleteRequest {
+                record_name: resolved.record_name.clone(),
+                record_change_tag: resolved.record_change_tag.clone(),
+                database_scope: destination.database_scope,
+                zone_name: destination.zone_name.clone(),
+                owner_record_name: destination.owner_record_name.clone(),
+            },
+            resolved: resolved.clone(),
+        }
+    }
+
+    pub fn resolved(&self) -> &CloudKitUploadedHeicAsset {
+        &self.resolved
+    }
+
+    pub fn into_resolved(self) -> CloudKitUploadedHeicAsset {
+        self.resolved
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -722,6 +889,29 @@ fn local_session_diagnostic_message(error: &UploadError) -> String {
         UploadError::InvalidSession(message) => message.clone(),
         _ => "session file is not locally valid".to_string(),
     }
+}
+
+/// Reads only the optional `expires_at_unix_seconds` field of a session file.
+///
+/// The refresh tooling records the earliest Apple auth-cookie expiry there so
+/// the monitor can warn ahead of time and stop network stages once it lapses.
+/// No credential value is decoded or returned.
+pub fn read_session_expiry(path: &Path) -> Result<Option<u64>, UploadError> {
+    #[derive(Deserialize)]
+    struct ExpiryOnly {
+        #[serde(default)]
+        expires_at_unix_seconds: Option<u64>,
+    }
+    let json = std::fs::read_to_string(path).map_err(|source| UploadError::ReadSession {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let expiry: ExpiryOnly =
+        serde_json::from_str(&json).map_err(|source| UploadError::DecodeSession {
+            path: Some(path.to_path_buf()),
+            source,
+        })?;
+    Ok(expiry.expires_at_unix_seconds)
 }
 
 pub fn load_cloudkit_delete_session(path: &Path) -> Result<CloudKitDeleteSession, UploadError> {
@@ -1064,15 +1254,68 @@ impl<T> CloudKitDeleteClient<T> {
 }
 
 impl<T: CloudKitDeleteTransport> CloudKitDeleteClient<T> {
-    pub fn delete_original(
+    /// Read-only: look up each requested original with the same
+    /// `records/lookup` payload the delete reconciliation uses and describe
+    /// the raw response per record without judging it. Owner record names are
+    /// reported only as their relation to the requested owner.
+    pub fn describe_delete_lookup(
         &mut self,
         session: &CloudKitDeleteSession,
-        request: &CloudKitDeleteRequest,
-    ) -> Result<CloudKitDeleteOutcome, UploadError> {
-        self.delete_cpl_asset(session, request)
+        request: &CloudKitDeleteBatchRequest,
+    ) -> Result<Vec<Value>, UploadError> {
+        validate_cloudkit_delete_batch_request(request)?;
+        let destination = cloudkit_delete_batch_destination(request)?;
+        validate_session_destination(session, &destination)?;
+        let record_names: Vec<&str> = request
+            .requests
+            .iter()
+            .map(|request| request.record_name.as_str())
+            .collect();
+        let response = self.transport.post_records_lookup(
+            session,
+            cloudkit_records_lookup_payload(&record_names, &["isDeleted"], &destination),
+        )?;
+        let records = response.get("records").and_then(Value::as_array).ok_or(
+            UploadError::InvalidCloudKitDeleteLookupResponse(
+                "records/lookup response must include records",
+            ),
+        )?;
+        let mut described = Vec::with_capacity(request.requests.len());
+        for item in &request.requests {
+            let record = records.iter().find(|record| {
+                record.get("recordName").and_then(Value::as_str) == Some(item.record_name.as_str())
+            });
+            described.push(describe_delete_lookup_record(record, item));
+        }
+        Ok(described)
     }
 
-    pub fn delete_cpl_asset(
+    /// Deletes our own uploaded HEIC record. The target can only come from
+    /// [`Self::resolve_uploaded_heic_delete_target`], which found the record
+    /// by the uploaded HEIC's SHA-256, so it can never name a RAW original.
+    pub fn delete_uploaded_heic(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        target: &UploadedHeicDeleteTarget,
+    ) -> Result<CloudKitDeleteOutcome, UploadError> {
+        self.delete_single_record_unchecked(session, &target.request)
+    }
+
+    /// Sends one iCloud delete of RAW originals. The only way to delete an
+    /// original: the batch can only be built from `DeleteAuthorized` tokens.
+    pub fn delete_originals_batch_with_preflight<E, F>(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        batch: &crate::delete_authority::AuthorizedDeleteBatch,
+        preflight: F,
+    ) -> Result<Vec<CloudKitDeleteOutcome>, CloudKitDeleteBatchSendError<E>>
+    where
+        F: FnOnce(&Value) -> Result<(), E>,
+    {
+        self.send_delete_batch_with_preflight_unchecked(session, batch.request(), preflight)
+    }
+
+    fn delete_single_record_unchecked(
         &mut self,
         session: &CloudKitDeleteSession,
         request: &CloudKitDeleteRequest,
@@ -1092,7 +1335,8 @@ impl<T: CloudKitDeleteTransport> CloudKitDeleteClient<T> {
         parse_cloudkit_delete_response(response, request)
     }
 
-    pub fn delete_originals_batch(
+    #[cfg(test)]
+    fn send_delete_batch_unchecked(
         &mut self,
         session: &CloudKitDeleteSession,
         request: &CloudKitDeleteBatchRequest,
@@ -1105,7 +1349,7 @@ impl<T: CloudKitDeleteTransport> CloudKitDeleteClient<T> {
         parse_cloudkit_delete_batch_response(response, request)
     }
 
-    pub fn delete_originals_batch_with_preflight<E, F>(
+    fn send_delete_batch_with_preflight_unchecked<E, F>(
         &mut self,
         session: &CloudKitDeleteSession,
         request: &CloudKitDeleteBatchRequest,
@@ -1194,6 +1438,26 @@ impl<T: CloudKitDeleteTransport + CloudKitOriginalAssetReadTransport> CloudKitDe
             request,
             UploadedHeicInitialStateMode::RequireActive,
         )
+    }
+
+    /// Resolves our uploaded HEIC by hash and returns the only value
+    /// [`CloudKitDeleteClient::delete_uploaded_heic`] accepts.
+    pub fn resolve_uploaded_heic_delete_target(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        request: &CloudKitUploadedHeicResolveRequest,
+    ) -> Result<UploadedHeicDeleteTarget, UploadError> {
+        let resolved = self.resolve_uploaded_heic_asset(session, request)?;
+        Ok(UploadedHeicDeleteTarget {
+            request: CloudKitDeleteRequest {
+                record_name: resolved.record_name.clone(),
+                record_change_tag: resolved.record_change_tag.clone(),
+                database_scope: request.database_scope,
+                zone_name: request.zone_name.clone(),
+                owner_record_name: request.owner_record_name.clone(),
+            },
+            resolved,
+        })
     }
 
     pub fn inspect_uploaded_heic_asset_initial_state(
@@ -1316,6 +1580,21 @@ pub trait CloudKitUploadedHeicReadTransport {
         download_url: &Url,
         expected_size_bytes: u64,
     ) -> Result<CloudKitResourceDownload, UploadError>;
+
+    /// Same download, also writing every byte to `sink` (a create-new temp
+    /// file the caller owns). The hash covers exactly the bytes written.
+    /// Transports that cannot write a copy refuse, so nothing is pulled.
+    fn download_resource_into(
+        &mut self,
+        _session: &CloudKitDeleteSession,
+        _download_url: &Url,
+        _expected_size_bytes: u64,
+        _sink: &mut File,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
+        Err(UploadError::InvalidCloudKitDeleteRequest(
+            "this transport cannot write a targeted HEIC pull",
+        ))
+    }
 }
 
 impl<T: CloudKitUploadedHeicReadTransport + ?Sized> CloudKitUploadedHeicReadTransport for &mut T {
@@ -1335,6 +1614,16 @@ impl<T: CloudKitUploadedHeicReadTransport + ?Sized> CloudKitUploadedHeicReadTran
     ) -> Result<CloudKitResourceDownload, UploadError> {
         (**self).download_resource(session, download_url, expected_size_bytes)
     }
+
+    fn download_resource_into(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+        sink: &mut File,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
+        (**self).download_resource_into(session, download_url, expected_size_bytes, sink)
+    }
 }
 
 pub struct CloudKitUploadedHeicReadClient<T> {
@@ -1348,6 +1637,23 @@ impl<T> CloudKitUploadedHeicReadClient<T> {
 }
 
 impl<T: CloudKitUploadedHeicReadTransport> CloudKitUploadedHeicReadClient<T> {
+    /// Readback that also writes the downloaded bytes to `sink`. Succeeds only
+    /// if the bytes hash to the uploaded HEIC's SHA-256 and size.
+    pub fn resolve_uploaded_heic_asset_into(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        request: &CloudKitUploadedHeicResolveRequest,
+        sink: &mut File,
+    ) -> Result<CloudKitUploadedHeicAsset, UploadError> {
+        resolve_uploaded_heic_asset_with_transport_into(
+            &mut self.transport,
+            session,
+            request,
+            UploadedHeicInitialStateMode::RequireActive,
+            Some(sink),
+        )
+    }
+
     pub fn resolve_uploaded_heic_asset(
         &mut self,
         session: &CloudKitDeleteSession,
@@ -1434,6 +1740,16 @@ fn resolve_uploaded_heic_asset_with_transport<T: CloudKitUploadedHeicReadTranspo
     request: &CloudKitUploadedHeicResolveRequest,
     mode: UploadedHeicInitialStateMode,
 ) -> Result<CloudKitUploadedHeicAsset, UploadError> {
+    resolve_uploaded_heic_asset_with_transport_into(transport, session, request, mode, None)
+}
+
+fn resolve_uploaded_heic_asset_with_transport_into<T: CloudKitUploadedHeicReadTransport>(
+    transport: &mut T,
+    session: &CloudKitDeleteSession,
+    request: &CloudKitUploadedHeicResolveRequest,
+    mode: UploadedHeicInitialStateMode,
+    sink: Option<&mut File>,
+) -> Result<CloudKitUploadedHeicAsset, UploadError> {
     validate_uploaded_heic_resolve_request(request)?;
     let destination = CloudKitLibraryDestination {
         database_scope: request.database_scope,
@@ -1481,8 +1797,15 @@ fn resolve_uploaded_heic_asset_with_transport<T: CloudKitUploadedHeicReadTranspo
         request,
         &asset.owner_record_name,
     )?;
-    let download =
-        transport.download_resource(session, &download_url, request.expected_size_bytes)?;
+    let download = match sink {
+        Some(sink) => transport.download_resource_into(
+            session,
+            &download_url,
+            request.expected_size_bytes,
+            sink,
+        )?,
+        None => transport.download_resource(session, &download_url, request.expected_size_bytes)?,
+    };
     if download.sha256 != request.expected_heic_sha256 {
         return Err(UploadError::CloudKitUploadedHeicDownloadHashMismatch {
             expected: request.expected_heic_sha256.clone(),
@@ -1505,6 +1828,123 @@ fn resolve_uploaded_heic_asset_with_transport<T: CloudKitUploadedHeicReadTranspo
 }
 
 impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
+    /// Query the authoritative Photos Recently Deleted index and prove each
+    /// requested CPLAsset in the exact database/zone/owner destination.
+    ///
+    /// The query is deliberately exhaustive (subject to `max_pages`) and
+    /// read-only.  A continuation marker that cannot be exhausted is an
+    /// error, never a negative proof.  The caller must keep unconfirmed
+    /// requests out of the Deleted state.
+    pub fn lookup_recently_deleted(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        request: &CloudKitDeleteBatchRequest,
+        start_rank: u64,
+        page_size: u64,
+        max_pages: u64,
+    ) -> Result<CloudKitRecentlyDeletedLookupResult, UploadError> {
+        validate_cloudkit_delete_batch_request(request)?;
+        if max_pages == 0 {
+            return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted query max_pages must be greater than zero",
+            ));
+        }
+        let first = request
+            .requests
+            .first()
+            .ok_or(UploadError::InvalidCloudKitDeleteRequest(
+                "at least one original asset delete request is required",
+            ))?;
+        let destination = CloudKitLibraryDestination {
+            database_scope: first.database_scope,
+            zone_name: first.zone_name.clone(),
+            owner_record_name: first.owner_record_name.clone(),
+        };
+        if request.requests.iter().any(|item| {
+            item.database_scope != destination.database_scope
+                || item.zone_name != destination.zone_name
+                || item.owner_record_name != destination.owner_record_name
+        }) {
+            return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted request mixes database or zone destinations",
+            ));
+        }
+        validate_session_destination(session, &destination)?;
+
+        let requested = request
+            .requests
+            .iter()
+            .map(|item| item.record_name.clone())
+            .collect::<BTreeSet<_>>();
+        let mut confirmed = BTreeMap::new();
+        let mut seen_record_names = BTreeSet::new();
+        let mut continuation_marker = None;
+        let mut pages_read = 0_u64;
+
+        loop {
+            if pages_read >= max_pages {
+                if continuation_marker.is_some() {
+                    return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                        "Recently Deleted query reached max_pages before exhaustion",
+                    ));
+                }
+                break;
+            }
+            let payload = cloudkit_recently_deleted_query_payload(
+                start_rank,
+                page_size,
+                continuation_marker.as_deref(),
+                &destination,
+            );
+            let response = self.transport.post_records_query(session, payload)?;
+            pages_read = pages_read.saturating_add(1);
+            let page =
+                parse_cloudkit_recently_deleted_query_response(response, &destination, &requested)?;
+            for record_name in page.unconfirmed {
+                if !seen_record_names.insert(record_name) {
+                    return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                        "Recently Deleted query returned duplicate CPLAsset recordName",
+                    ));
+                }
+            }
+            for (record_name, proof) in page.confirmed {
+                if !seen_record_names.insert(record_name.clone())
+                    || confirmed.insert(record_name, proof).is_some()
+                {
+                    return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                        "Recently Deleted query returned duplicate CPLAsset recordName",
+                    ));
+                }
+            }
+            continuation_marker = page.continuation_marker;
+            if continuation_marker.is_none() {
+                break;
+            }
+        }
+
+        let mut confirmed_proofs = Vec::new();
+        let mut unconfirmed_requests = Vec::new();
+        for item in &request.requests {
+            if let Some(proof) = confirmed.remove(&item.record_name) {
+                confirmed_proofs.push(proof);
+            } else {
+                // A false/missing marker is intentionally indistinguishable
+                // from an absent record to the state machine: neither is a
+                // Recently Deleted proof.
+                unconfirmed_requests.push(item.clone());
+            }
+        }
+        if !confirmed.is_empty() {
+            return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted query returned an unrequested CPLAsset",
+            ));
+        }
+        Ok(CloudKitRecentlyDeletedLookupResult {
+            confirmed: confirmed_proofs,
+            unconfirmed: unconfirmed_requests,
+        })
+    }
+
     pub fn resolve_original_asset(
         &mut self,
         session: &CloudKitDeleteSession,
@@ -2015,6 +2455,7 @@ fn build_batch_resolve_outcome(
                         filename: target.filename.clone(),
                         size_bytes: target.raw_size_bytes,
                         matched_raw_sha256: target.matched_raw_sha256.clone(),
+                        raw_resource_count: Some(raw_candidate.asset.raw_resource_count),
                     },
                     replacement_proof: CloudKitReplacementResourceProof {
                         record_name: replacement_candidate.asset.record_name.clone(),
@@ -2040,6 +2481,7 @@ fn build_batch_resolve_outcome(
                         filename: target.filename.clone(),
                         size_bytes: target.raw_size_bytes,
                         matched_raw_sha256: target.matched_raw_sha256.clone(),
+                        raw_resource_count: Some(candidate.asset.raw_resource_count),
                     },
                 }
             } else if let Some(candidate) = unique_replacement_match {
@@ -2257,6 +2699,16 @@ impl ReqwestCloudKitTransport {
         download_url: &Url,
         expected_size_bytes: u64,
     ) -> Result<CloudKitResourceDownload, UploadError> {
+        self.download_resource_tee(session, download_url, expected_size_bytes, None)
+    }
+
+    fn download_resource_tee(
+        &self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+        mut sink: Option<&mut File>,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
         validate_cloudkit_resource_download_url(download_url)?;
         session.validate()?;
         let mut response = self
@@ -2302,6 +2754,14 @@ impl ReqwestCloudKitTransport {
                     actual: size_bytes,
                 });
             }
+            if let Some(sink) = sink.as_deref_mut() {
+                sink.write_all(&buffer[..bytes_read]).map_err(|source| {
+                    UploadError::ReadUploadResponse {
+                        operation: "resource_download_write",
+                        source,
+                    }
+                })?;
+            }
             hasher.update(&buffer[..bytes_read]);
         }
         if size_bytes != expected_size_bytes {
@@ -2309,6 +2769,13 @@ impl ReqwestCloudKitTransport {
                 expected: expected_size_bytes,
                 actual: size_bytes,
             });
+        }
+        if let Some(sink) = sink {
+            sink.sync_all()
+                .map_err(|source| UploadError::ReadUploadResponse {
+                    operation: "resource_download_sync",
+                    source,
+                })?;
         }
         Ok(CloudKitResourceDownload {
             sha256: format!("{:x}", hasher.finalize()),
@@ -2458,6 +2925,26 @@ impl CloudKitOriginalAssetReadTransport for ReqwestCloudKitDeleteTransport {
     }
 }
 
+impl CloudKitUploadedHeicReadTransport for ReqwestCloudKitDeleteTransport {
+    fn post_records_lookup(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        payload: Value,
+    ) -> Result<Value, UploadError> {
+        <Self as CloudKitDeleteTransport>::post_records_lookup(self, session, payload)
+    }
+
+    fn download_resource(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
+        self.transport
+            .download_resource(session, download_url, expected_size_bytes)
+    }
+}
+
 /// CloudKit transport restricted to original-asset queries and resource downloads.
 ///
 /// ```compile_fail
@@ -2570,6 +3057,17 @@ impl CloudKitUploadedHeicReadTransport for ReqwestCloudKitReadTransport {
     ) -> Result<CloudKitResourceDownload, UploadError> {
         self.transport
             .download_resource(session, download_url, expected_size_bytes)
+    }
+
+    fn download_resource_into(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+        sink: &mut File,
+    ) -> Result<CloudKitResourceDownload, UploadError> {
+        self.transport
+            .download_resource_tee(session, download_url, expected_size_bytes, Some(sink))
     }
 }
 
@@ -2884,6 +3382,38 @@ fn cloudkit_original_asset_query_payload(
             "resOriginalVidComplWidth",
             "resOriginalVidComplHeight"
         ],
+        "zoneID": destination.zone_id_payload()
+    });
+    if let Some(marker) = continuation_marker {
+        payload["continuationMarker"] = json!(marker);
+    }
+    payload
+}
+
+fn cloudkit_recently_deleted_query_payload(
+    start_rank: u64,
+    page_size: u64,
+    continuation_marker: Option<&str>,
+    destination: &CloudKitLibraryDestination,
+) -> Value {
+    let mut payload = json!({
+        "query": {
+            "recordType": CLOUDKIT_RECENTLY_DELETED_QUERY_RECORD_TYPE,
+            "filterBy": [
+                {
+                    "fieldName": "direction",
+                    "comparator": "EQUALS",
+                    "fieldValue": {"type": "STRING", "value": "ASCENDING"}
+                },
+                {
+                    "fieldName": "startRank",
+                    "comparator": "EQUALS",
+                    "fieldValue": {"type": "INT64", "value": start_rank}
+                }
+            ]
+        },
+        "resultsLimit": page_size.max(2),
+        "desiredKeys": ["isDeleted"],
         "zoneID": destination.zone_id_payload()
     });
     if let Some(marker) = continuation_marker {
@@ -3345,21 +3875,40 @@ fn parse_cloudkit_delete_state_lookup_response(
                 "records/lookup returned an empty recordChangeTag",
             ));
         }
-        let is_deleted = record
+        // CloudKit omits isDeleted from a lookup of a live record (the field
+        // is only written once set). An omitted field therefore means "not
+        // deleted", but only together with an unchanged recordChangeTag: a
+        // delete always changes the tag, so an omitted field with a changed
+        // tag stays an error and never counts either way.
+        let is_deleted = match record
             .get("fields")
             .and_then(|fields| fields.get("isDeleted"))
-            .and_then(|is_deleted| is_deleted.get("value"))
-            .ok_or(UploadError::InvalidCloudKitDeleteLookupResponse(
-                "records/lookup response missing isDeleted",
-            ))?;
-        let is_deleted = match (is_deleted.as_bool(), is_deleted.as_i64()) {
-            (Some(value), _) => value,
-            (_, Some(0)) => false,
-            (_, Some(1)) => true,
-            _ => {
-                return Err(UploadError::InvalidCloudKitDeleteLookupResponse(
-                    "records/lookup returned malformed isDeleted",
-                ));
+        {
+            None => {
+                if record_change_tag != request.record_change_tag {
+                    return Err(UploadError::InvalidCloudKitDeleteLookupResponse(
+                        "records/lookup response missing isDeleted",
+                    ));
+                }
+                false
+            }
+            Some(field) => {
+                let value =
+                    field
+                        .get("value")
+                        .ok_or(UploadError::InvalidCloudKitDeleteLookupResponse(
+                            "records/lookup returned malformed isDeleted",
+                        ))?;
+                match (value.as_bool(), value.as_i64()) {
+                    (Some(value), _) => value,
+                    (_, Some(0)) => false,
+                    (_, Some(1)) => true,
+                    _ => {
+                        return Err(UploadError::InvalidCloudKitDeleteLookupResponse(
+                            "records/lookup returned malformed isDeleted",
+                        ));
+                    }
+                }
             }
         };
 
@@ -3439,10 +3988,88 @@ fn parse_cloudkit_delete_record(
     })
 }
 
+fn describe_owner_relation(observed: Option<&Value>, requested: Option<&str>) -> &'static str {
+    match (observed, requested) {
+        (None, _) => "absent",
+        (Some(value), _) if !value.is_string() => "malformed",
+        (Some(value), Some(requested)) if value.as_str() == Some(requested) => "same_as_request",
+        (Some(value), _) if value.as_str() == Some("_defaultOwner") => "default_owner_placeholder",
+        (Some(value), _) if value.as_str() == Some("__defaultOwner__") => {
+            "default_owner_placeholder"
+        }
+        (Some(_), None) => "present_but_request_has_none",
+        (Some(_), Some(_)) => "different_owner",
+    }
+}
+
+fn describe_delete_lookup_record(record: Option<&Value>, request: &CloudKitDeleteRequest) -> Value {
+    let Some(record) = record else {
+        return json!({"record_name": request.record_name, "present": false});
+    };
+    let zone = record.get("zoneID");
+    let zone_object = zone.and_then(Value::as_object);
+    let is_deleted = record
+        .get("fields")
+        .and_then(|fields| fields.get("isDeleted"))
+        .and_then(|is_deleted| is_deleted.get("value"))
+        .cloned();
+    let change_tag = record.get("recordChangeTag").and_then(Value::as_str);
+    json!({
+        "record_name": request.record_name,
+        "present": true,
+        "server_error_code": record.get("serverErrorCode").cloned(),
+        "record_type": record.get("recordType").cloned(),
+        "zone_id_present": zone.is_some(),
+        "zone_id_keys": zone_object.map(|zone| zone.keys().cloned().collect::<Vec<_>>()),
+        "zone_name_matches": zone_object
+            .and_then(|zone| zone.get("zoneName"))
+            .and_then(Value::as_str)
+            .map(|name| name == request.zone_name),
+        "zone_type": zone_object.and_then(|zone| zone.get("zoneType")).cloned(),
+        "owner_relation": describe_owner_relation(
+            zone_object.and_then(|zone| zone.get("ownerRecordName")),
+            request.owner_record_name.as_deref(),
+        ),
+        "strict_zone_match": cloudkit_delete_record_zone_matches(record, request),
+        "is_deleted": is_deleted,
+        "change_tag_changed": change_tag.map(|tag| tag != request.record_change_tag),
+    })
+}
+
 fn cloudkit_delete_record_zone_matches(record: &Value, request: &CloudKitDeleteRequest) -> bool {
+    delete_response_zone_matches(
+        record,
+        request,
+        OWN_ACCOUNT.get().map(|(_, own_owner)| own_owner.as_str()),
+    )
+}
+
+/// A records/lookup or records/modify response record is in the requested
+/// zone only when its zoneID names exactly that zone and owner.
+///
+/// The private database omits zoneID for records in the account's own zones:
+/// PrimarySync, and (since owned SharedSync zones are addressed through the
+/// private database) the SharedSync zone this account owns. Every such request
+/// names one zone in its payload, so an omitted zoneID is accepted only for
+/// those two cases; any other omission, and any zoneID that names a different
+/// zone or owner, fails.
+fn delete_response_zone_matches(
+    record: &Value,
+    request: &CloudKitDeleteRequest,
+    own_owner_record_name: Option<&str>,
+) -> bool {
     let Some(zone) = record.get("zoneID") else {
-        return request.database_scope == CloudKitDatabaseScope::Private
-            && request.zone_name == PRIMARY_SYNC_ZONE;
+        if request.database_scope != CloudKitDatabaseScope::Private {
+            return false;
+        }
+        if request.zone_name == PRIMARY_SYNC_ZONE {
+            return true;
+        }
+        return request.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+            && matches!(
+                (own_owner_record_name, request.owner_record_name.as_deref()),
+                (Some(own), Some(owner)) if own == owner
+            );
     };
     let Some(zone) = zone.as_object() else {
         return false;
@@ -3510,6 +4137,7 @@ struct OriginalAssetBatchCandidate {
 struct OriginalAssetRemoteAsset {
     record_name: String,
     record_change_tag: String,
+    raw_resource_count: u32,
 }
 
 #[derive(Clone)]
@@ -3769,6 +4397,10 @@ fn parse_original_asset_query_response(
         }
         let mut target_sizes = BTreeSet::new();
         target_sizes.insert(request.raw_size_bytes);
+        let raw_resources = raw_resource_count(&record_pair_original_asset_resources(
+            &asset.record,
+            master,
+        )?);
         for (_, download_url) in
             record_pair_matching_raw_resource_urls(&asset.record, master, &target_sizes)?
         {
@@ -3783,6 +4415,7 @@ fn parse_original_asset_query_response(
                     filename: request.filename.clone(),
                     size_bytes: request.raw_size_bytes,
                     matched_raw_sha256: request.matched_raw_sha256.clone(),
+                    raw_resource_count: Some(raw_resources),
                 },
                 download_url,
             });
@@ -3890,6 +4523,7 @@ fn parse_original_asset_batch_query_response(
         let asset = OriginalAssetRemoteAsset {
             record_name: asset.record_name,
             record_change_tag: asset.record_change_tag,
+            raw_resource_count: raw_resource_count(&resources),
         };
         matches.extend(resources.into_iter().filter_map(|resource| {
             let relevant = matching_cohort_indexes.iter().any(|cohort_index| {
@@ -3961,20 +4595,46 @@ fn parse_uploaded_heic_asset_lookup_response(
     let fields = record_fields(record)?;
     let initial_remote_state = match mode {
         UploadedHeicInitialStateMode::RequireActive => {
-            match field_value(fields, "isDeleted") {
-                Some(value) if value.as_bool() == Some(false) || value.as_i64() == Some(0) => {}
-                Some(value) if cloudkit_truthy(value) => {
-                    return Err(UploadError::InvalidCloudKitUploadedHeicResponse(
-                        "uploaded HEIC asset is already deleted",
-                    ));
+            // A top-level tombstone always wins and fails closed. Apple omits
+            // the `isDeleted` field on freshly uploaded assets even when it
+            // was requested, so an omitted marker is accepted only together
+            // with an explicit top-level `deleted: false`, exactly as the
+            // full-fields inspector does, and is reported as unmarked.
+            let top_level_deleted = record.get("deleted");
+            if top_level_deleted.is_some_and(|value| value.as_bool() != Some(false)) {
+                return Err(UploadError::InvalidCloudKitUploadedHeicResponse(
+                    if top_level_deleted.and_then(Value::as_bool) == Some(true) {
+                        "uploaded HEIC asset is already deleted"
+                    } else {
+                        "uploaded HEIC top-level delete state is malformed"
+                    },
+                ));
+            }
+            match fields.get("isDeleted") {
+                None if top_level_deleted.and_then(Value::as_bool) == Some(false) => {
+                    CloudKitUploadedHeicInitialState::ActiveUnmarked
                 }
-                _ => {
+                None => {
                     return Err(UploadError::InvalidCloudKitUploadedHeicResponse(
                         "uploaded HEIC active delete state is malformed",
                     ));
                 }
+                Some(_) => match field_value(fields, "isDeleted") {
+                    Some(value) if value.as_bool() == Some(false) || value.as_i64() == Some(0) => {
+                        CloudKitUploadedHeicInitialState::Active
+                    }
+                    Some(value) if cloudkit_truthy(value) => {
+                        return Err(UploadError::InvalidCloudKitUploadedHeicResponse(
+                            "uploaded HEIC asset is already deleted",
+                        ));
+                    }
+                    _ => {
+                        return Err(UploadError::InvalidCloudKitUploadedHeicResponse(
+                            "uploaded HEIC active delete state is malformed",
+                        ));
+                    }
+                },
             }
-            CloudKitUploadedHeicInitialState::Active
         }
         UploadedHeicInitialStateMode::ObserveExact => match field_value(fields, "isDeleted") {
             Some(value) if value.as_bool() == Some(false) || value.as_i64() == Some(0) => {
@@ -4261,6 +4921,151 @@ fn parse_cloudkit_continuation_marker(value: &Value) -> Result<Option<String>, U
             "records/query continuationMarker must be a non-empty string",
         ))?;
     Ok(Some(marker.to_string()))
+}
+
+#[derive(Debug)]
+struct CloudKitRecentlyDeletedQueryPage {
+    continuation_marker: Option<String>,
+    confirmed: Vec<(String, CloudKitRecentlyDeletedProof)>,
+    unconfirmed: BTreeSet<String>,
+}
+
+fn parse_cloudkit_recently_deleted_query_response(
+    value: Value,
+    destination: &CloudKitLibraryDestination,
+    requested: &BTreeSet<String>,
+) -> Result<CloudKitRecentlyDeletedQueryPage, UploadError> {
+    let records = value.get("records").and_then(Value::as_array).ok_or(
+        UploadError::InvalidCloudKitRecentlyDeletedResponse(
+            "Recently Deleted records/query response must include records",
+        ),
+    )?;
+    let continuation_marker = parse_recently_deleted_continuation_marker(&value)?;
+    let mut confirmed = Vec::new();
+    let mut unconfirmed = BTreeSet::new();
+    let mut seen_requested_record_names = BTreeSet::new();
+    for record in records {
+        if record.get("serverErrorCode").is_some() {
+            return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted records/query returned a record error",
+            ));
+        }
+        let record_type = record.get("recordType").and_then(Value::as_str).ok_or(
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted record missing recordType",
+            ),
+        )?;
+        let record_name = record.get("recordName").and_then(Value::as_str);
+        let known_record_type = matches!(
+            record_type,
+            CLOUDKIT_RECENTLY_DELETED_QUERY_RECORD_TYPE
+                | "CPLAssetDeletedByExpungedDate"
+                | "CPLAsset"
+                | "CPLMaster"
+        );
+        if !known_record_type {
+            if record_name.is_some_and(|name| requested.contains(name)) {
+                return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                    "Recently Deleted response returned an unknown recordType for a requested record",
+                ));
+            }
+            continue;
+        }
+        validate_recently_deleted_zone_identity(record, destination)?;
+        if record_type == "CPLMaster" {
+            continue;
+        }
+        let record_name = record_name.filter(|name| !name.trim().is_empty()).ok_or(
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted CPLAsset missing recordName",
+            ),
+        )?;
+        if !requested.contains(record_name) {
+            // Query responses may include assets outside this delete batch;
+            // they are still destination-validated but do not become proof.
+            continue;
+        }
+        if !seen_requested_record_names.insert(record_name.to_string()) {
+            return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted query returned duplicate CPLAsset recordName",
+            ));
+        }
+        let record_change_tag = record
+            .get("recordChangeTag")
+            .and_then(Value::as_str)
+            .filter(|tag| !tag.trim().is_empty())
+            .ok_or(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted CPLAsset missing recordChangeTag",
+            ))?;
+        let is_deleted = record
+            .get("fields")
+            .and_then(|fields| fields.get("isDeleted"))
+            .and_then(|field| field.get("value"));
+        if !is_deleted.is_some_and(cloudkit_truthy) {
+            unconfirmed.insert(record_name.to_string());
+            continue;
+        }
+        confirmed.push((
+            record_name.to_string(),
+            CloudKitRecentlyDeletedProof {
+                record_name: record_name.to_string(),
+                record_change_tag: record_change_tag.to_string(),
+                database_scope: destination.database_scope,
+                zone_name: destination.zone_name.clone(),
+                owner_record_name: destination.owner_record_name.clone(),
+                query_record_type: CLOUDKIT_RECENTLY_DELETED_QUERY_RECORD_TYPE.to_string(),
+            },
+        ));
+    }
+    Ok(CloudKitRecentlyDeletedQueryPage {
+        continuation_marker,
+        confirmed,
+        unconfirmed,
+    })
+}
+
+fn parse_recently_deleted_continuation_marker(
+    value: &Value,
+) -> Result<Option<String>, UploadError> {
+    let response = value
+        .as_object()
+        .ok_or(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+            "Recently Deleted records/query response must be an object",
+        ))?;
+    let Some(marker) = response.get("continuationMarker") else {
+        return Ok(None);
+    };
+    let marker = marker
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+            "Recently Deleted continuationMarker must be a non-empty string",
+        ))?;
+    Ok(Some(marker.to_string()))
+}
+
+fn validate_recently_deleted_zone_identity(
+    record: &Value,
+    destination: &CloudKitLibraryDestination,
+) -> Result<(), UploadError> {
+    let zone = record.get("zoneID").and_then(Value::as_object).ok_or(
+        UploadError::InvalidCloudKitRecentlyDeletedResponse(
+            "Recently Deleted record missing zoneID",
+        ),
+    )?;
+    if zone.get("zoneName").and_then(Value::as_str) != Some(destination.zone_name.as_str()) {
+        return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+            "Recently Deleted record zone differs from the requested destination",
+        ));
+    }
+    if zone.get("ownerRecordName").and_then(Value::as_str)
+        != destination.owner_record_name.as_deref()
+    {
+        return Err(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+            "Recently Deleted record owner differs from the requested destination",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_cloudkit_asset_record(
@@ -4686,6 +5491,14 @@ fn cloudkit_unix_seconds(value: &Value) -> Option<u64> {
     Some(seconds.round() as u64)
 }
 
+fn raw_resource_count(resources: &[OriginalAssetRemoteResource]) -> u32 {
+    resources
+        .iter()
+        .filter(|resource| resource.kind == CloudKitOriginalAssetCandidateKind::Raw)
+        .count()
+        .min(u32::MAX as usize) as u32
+}
+
 fn asset_date_matches(asset_date: u64, source_captured: u64, tolerance: u64) -> bool {
     asset_date.abs_diff(source_captured) <= tolerance
 }
@@ -4773,7 +5586,10 @@ fn payload_database_scope(
         .and_then(|zone_id| zone_id.get("zoneName"))
         .and_then(Value::as_str)
         .map(|zone_name| {
-            if zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX) {
+            if zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+                && !(zone_name == session.zone.zone_name
+                    && owned_shared_sync_in_private_scope(&session.zone))
+            {
                 CloudKitDatabaseScope::Shared
             } else {
                 CloudKitDatabaseScope::Private
@@ -5222,6 +6038,8 @@ pub fn build_upload_proof(
 struct RawUploadSession {
     dsid: Option<String>,
     photosupload_url: Option<String>,
+    #[serde(default)]
+    sharedlibrary_url: Option<String>,
     webservices: Option<RawWebServices>,
     cookies: Option<Vec<RawCookie>>,
     local_time_zone_id: Option<String>,
@@ -5233,6 +6051,17 @@ struct RawUploadSession {
 impl RawUploadSession {
     fn validate(self) -> Result<UploadSession, UploadError> {
         let dsid = validate_dsid(self.dsid)?;
+        let sharedlibrary_url = self
+            .sharedlibrary_url
+            .clone()
+            .or_else(|| {
+                self.webservices
+                    .as_ref()
+                    .and_then(|webservices| webservices.sharedlibrary.as_ref())
+                    .and_then(|sharedlibrary| sharedlibrary.url.clone())
+            })
+            .map(|url| validate_sharedlibrary_url(&url))
+            .transpose()?;
         let photosupload_url = self
             .photosupload_url
             .or_else(|| {
@@ -5283,6 +6112,7 @@ impl RawUploadSession {
         Ok(UploadSession {
             dsid,
             photosupload_url,
+            sharedlibrary_url,
             cookies,
             local_time_zone_id,
             time_zone_offset_minutes,
@@ -5348,6 +6178,13 @@ impl RawCloudKitDeleteSession {
             owner_record_name,
         };
         validate_library_destination(&zone)?;
+        if owned_shared_sync_in_private_scope(&zone)
+            && OWN_ACCOUNT.get().map(|(own_dsid, _)| own_dsid.as_str()) != Some(dsid.as_str())
+        {
+            return Err(UploadError::InvalidSession(
+                "SharedSync zones must use the shared CloudKit database scope".to_string(),
+            ));
+        }
         let cookies = self
             .cookies
             .ok_or_else(|| UploadError::InvalidSession("cookies are required".to_string()))?;
@@ -5422,6 +6259,8 @@ impl RawCloudKitQueryParam {
 struct RawWebServices {
     photosupload: Option<RawServiceUrl>,
     ckdatabasews: Option<RawServiceUrl>,
+    #[serde(default)]
+    sharedlibrary: Option<RawServiceUrl>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5442,6 +6281,235 @@ impl RawCookie {
         let cookie = UploadCookie { name, value };
         validate_cloudkit_cookie(&cookie)?;
         Ok(cookie)
+    }
+}
+
+fn validate_sharedlibrary_url(raw_url: &str) -> Result<Url, UploadError> {
+    let url = Url::parse(raw_url).map_err(|_| {
+        UploadError::InvalidSession("sharedlibrary_url must be an absolute HTTPS URL".to_string())
+    })?;
+    if url.scheme() != "https" {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url must use https".to_string(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url must not include credentials".to_string(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url must not include query or fragment".to_string(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| {
+            UploadError::InvalidSession("sharedlibrary_url host is required".to_string())
+        })?
+        .to_ascii_lowercase();
+    let apple_host = host == "sharedlibrary.icloud.com"
+        || host.ends_with("-sharedlibrary.icloud.com")
+        || host == "sharedlibrary.icloud.com.cn"
+        || host.ends_with("-sharedlibrary.icloud.com.cn");
+    if !apple_host {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url host is not an Apple Shared Library host".to_string(),
+        ));
+    }
+    if !url.path().trim_end_matches('/').is_empty() {
+        return Err(UploadError::InvalidSession(
+            "sharedlibrary_url path must be empty or /".to_string(),
+        ));
+    }
+    Ok(url)
+}
+
+/// A PrimarySync CPLMaster/CPLAsset pair to move into a SharedSync zone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharedLibraryMoveRequest {
+    pub origin_destination: CloudKitLibraryDestination,
+    pub target_destination: CloudKitLibraryDestination,
+    pub origin_cpl_master: String,
+    pub origin_cpl_asset: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SharedLibraryMoveOutcome {
+    pub target_cpl_master: String,
+    pub target_cpl_asset: String,
+}
+
+fn validate_shared_library_move_request(
+    request: &SharedLibraryMoveRequest,
+) -> Result<(), UploadError> {
+    if request.origin_destination.zone_name != PRIMARY_SYNC_ZONE
+        || request.origin_destination.database_scope != CloudKitDatabaseScope::Private
+    {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move origin must be PrimarySync",
+        ));
+    }
+    let target = &request.target_destination;
+    let shared_target = target.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
+        && (target.database_scope == CloudKitDatabaseScope::Shared
+            || owned_shared_sync_in_private_scope(target));
+    if !shared_target || target.owner_record_name.is_none() {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move destination must be an owned SharedSync zone",
+        ));
+    }
+    for (value, label) in [
+        (&request.origin_cpl_master, "origin CPLMaster"),
+        (&request.origin_cpl_asset, "origin CPLAsset"),
+    ] {
+        if value.trim().is_empty() {
+            return Err(UploadError::InvalidPhotosUploadResponse(label));
+        }
+        reject_cloudkit_identity_chars(value, label)?;
+    }
+    Ok(())
+}
+
+/// Same wire shape the August SharedSync runs used.
+/// The Shared Library service names zones with their CloudKit zone type.
+fn sharedlibrary_move_zone_id(destination: &CloudKitLibraryDestination) -> Value {
+    let mut zone_id = destination.zone_id_payload();
+    if let Value::Object(fields) = &mut zone_id {
+        fields.insert("zoneType".to_string(), json!("REGULAR_CUSTOM_ZONE"));
+    }
+    zone_id
+}
+
+pub fn sharedlibrary_move_payload(
+    request: &SharedLibraryMoveRequest,
+) -> Result<Value, UploadError> {
+    validate_shared_library_move_request(request)?;
+    Ok(json!({
+        "originZoneId": sharedlibrary_move_zone_id(&request.origin_destination),
+        "destinationZoneId": sharedlibrary_move_zone_id(&request.target_destination),
+        "operations": [
+            {"originRecordId": request.origin_cpl_master},
+            {"originRecordId": request.origin_cpl_asset},
+        ],
+    }))
+}
+
+pub fn parse_shared_library_move_response(
+    response: &Value,
+    request: &SharedLibraryMoveRequest,
+) -> Result<SharedLibraryMoveOutcome, UploadError> {
+    validate_shared_library_move_request(request)?;
+    if response
+        .get("batchError")
+        .is_some_and(|batch_error| !batch_error.is_null())
+    {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move response contains batchError",
+        ));
+    }
+    let operations = response.get("operations").and_then(Value::as_array).ok_or(
+        UploadError::InvalidPhotosUploadResponse("shared move response missing operations"),
+    )?;
+    if operations.len() != 2 {
+        return Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move response must contain exactly two operations",
+        ));
+    }
+    let mut target_cpl_master = None;
+    let mut target_cpl_asset = None;
+    for operation in operations {
+        let moved = operation
+            .get("movedRecord")
+            .and_then(Value::as_object)
+            .ok_or(UploadError::InvalidPhotosUploadResponse(
+                "shared move response operation missing movedRecord",
+            ))?;
+        let code = moved
+            .get("serverErrorCode")
+            .ok_or(UploadError::InvalidPhotosUploadResponse(
+                "shared move response movedRecord missing serverErrorCode",
+            ))?;
+        if !code.is_null()
+            && code.as_i64() != Some(0)
+            && !matches!(code.as_str(), Some("") | Some("0"))
+        {
+            return Err(UploadError::InvalidPhotosUploadResponse(
+                "shared move response contains a server error",
+            ));
+        }
+        let record_type = moved.get("recordType").and_then(Value::as_str).ok_or(
+            UploadError::InvalidPhotosUploadResponse(
+                "shared move response movedRecord missing recordType",
+            ),
+        )?;
+        let record_name = moved
+            .get("recordName")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(UploadError::InvalidPhotosUploadResponse(
+                "shared move response movedRecord missing recordName",
+            ))?;
+        reject_cloudkit_identity_chars(record_name, "moved recordName")?;
+        match record_type {
+            "CPLMaster" if target_cpl_master.is_none() => {
+                target_cpl_master = Some(record_name.to_string())
+            }
+            "CPLAsset" if target_cpl_asset.is_none() => {
+                target_cpl_asset = Some(record_name.to_string())
+            }
+            "CPLMaster" | "CPLAsset" => {
+                return Err(UploadError::InvalidPhotosUploadResponse(
+                    "shared move response contains duplicate moved records",
+                ));
+            }
+            _ => {}
+        }
+    }
+    match (target_cpl_master, target_cpl_asset) {
+        (Some(target_cpl_master), Some(target_cpl_asset)) => Ok(SharedLibraryMoveOutcome {
+            target_cpl_master,
+            target_cpl_asset,
+        }),
+        _ => Err(UploadError::InvalidPhotosUploadResponse(
+            "shared move response did not return both CPLMaster and CPLAsset",
+        )),
+    }
+}
+
+impl ReqwestPhotosUploadTransport {
+    /// POST {sharedlibrary_url}/sharedlibrary/move?dsid=..., the call the
+    /// August SharedSync pipeline used.
+    pub fn post_shared_library_move(
+        &mut self,
+        session: &UploadSession,
+        request: &SharedLibraryMoveRequest,
+    ) -> Result<SharedLibraryMoveOutcome, UploadError> {
+        let mut url = session.sharedlibrary_url.clone().ok_or_else(|| {
+            UploadError::InvalidSession(
+                "sharedlibrary_url is required for SharedSync moves".to_string(),
+            )
+        })?;
+        url.set_path("/sharedlibrary/move");
+        url.set_query(Some(&format!("dsid={}", session.dsid)));
+        let response = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .header(reqwest::header::COOKIE, cookie_header(session)?)
+            .body(sharedlibrary_move_payload(request)?.to_string())
+            .send()
+            .map_err(|source| UploadError::Network {
+                operation: "sharedlibrary_move",
+                source,
+            })?;
+        let value = read_json_response(response, "sharedlibrary_move")?;
+        if let Some(batch_error) = value.get("batchError").filter(|error| !error.is_null()) {
+            let detail: String = batch_error.to_string().chars().take(400).collect();
+            eprintln!("sharedlibrary_move batchError: {detail}");
+        }
+        parse_shared_library_move_response(&value, request)
     }
 }
 
@@ -5755,6 +6823,9 @@ pub(crate) fn validate_library_destination(
     if destination.database_scope == CloudKitDatabaseScope::Private
         && destination.zone_name.starts_with(SHARED_SYNC_ZONE_PREFIX)
     {
+        if owned_shared_sync_in_private_scope(destination) {
+            return Ok(());
+        }
         return Err(UploadError::InvalidSession(
             "SharedSync zones must use the shared CloudKit database scope".to_string(),
         ));
@@ -6093,8 +7164,116 @@ mod tests {
     use super::*;
     use crate::adjusted_source::{AdjustedSourceError, CloudKitAdjustedSourceTransport};
     use serde_json::json;
+    use std::collections::VecDeque;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
+
+    fn shared_test_destination() -> CloudKitLibraryDestination {
+        CloudKitLibraryDestination {
+            database_scope: CloudKitDatabaseScope::Shared,
+            zone_name: "SharedSync-ABCDEF123456".to_string(),
+            owner_record_name: Some("_shared-owner".to_string()),
+        }
+    }
+
+    #[test]
+    fn upload_payloads_target_the_originals_library_zone_and_owner() {
+        let shared = shared_test_destination();
+        let create = create_upload_url_payload(42, &shared);
+        assert_eq!(create["zoneName"], json!("SharedSync-ABCDEF123456"));
+        assert_eq!(create["ownerRecordName"], json!("_shared-owner"));
+        let single_file = SingleFileUploadRequest {
+            file_checksum: "checksum".to_string(),
+            size_bytes: 42,
+            wrapping_key: None,
+            reference_checksum: "reference".to_string(),
+            receipt: "receipt".to_string(),
+        };
+        let put = put_asset_payload(
+            "IMG_0001.heic",
+            1_700_000_000_000,
+            -480,
+            "America/Los_Angeles",
+            &single_file,
+            &shared,
+        );
+        assert_eq!(put["zoneName"], json!("SharedSync-ABCDEF123456"));
+        assert_eq!(put["ownerRecordName"], json!("_shared-owner"));
+        assert_eq!(put["files"][0]["lastModDate"], json!(1_700_000_000_000u64));
+
+        let primary = CloudKitLibraryDestination::primary_sync();
+        let create = create_upload_url_payload(42, &primary);
+        assert_eq!(create["zoneName"], json!(PRIMARY_SYNC_ZONE));
+        assert!(create.get("ownerRecordName").is_none());
+        let put = put_asset_payload("a.heic", 1, 0, "UTC", &single_file, &primary);
+        assert_eq!(put["zoneName"], json!(PRIMARY_SYNC_ZONE));
+        assert!(put.get("ownerRecordName").is_none());
+    }
+
+    #[test]
+    fn upload_is_dated_from_the_original_capture_time() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let heic_path = tempdir.path().join("IMG_0001.heic");
+        std::fs::write(&heic_path, b"heic").expect("write");
+        let source = VerifiedUploadSource::open_candidate(&heic_path).expect("open");
+        let encoded_at = source.last_modified_millis;
+        assert_eq!(
+            source.with_capture_time(None).last_modified_millis,
+            encoded_at
+        );
+        let source = VerifiedUploadSource::open_candidate(&heic_path).expect("open");
+        assert_eq!(
+            source
+                .with_capture_time(Some(1_792_828_515))
+                .last_modified_millis,
+            1_792_828_515_000
+        );
+    }
+
+    #[test]
+    fn one_account_session_binds_to_either_library() {
+        let session = valid_delete_session();
+        let shared = shared_test_destination();
+        let bound = session.bound_to(&shared).expect("bind to shared library");
+        assert_eq!(bound.zone, shared);
+        assert_eq!(bound.database_scope, CloudKitDatabaseScope::Shared);
+        assert_eq!(bound.dsid, session.dsid);
+        validate_session_destination(&bound, &shared).expect("bound session serves shared");
+        assert!(
+            validate_session_destination(&bound, &CloudKitLibraryDestination::primary_sync())
+                .is_err()
+        );
+
+        let rebound = bound
+            .bound_to(&CloudKitLibraryDestination::primary_sync())
+            .expect("bind back to primary");
+        assert_eq!(rebound.zone, CloudKitLibraryDestination::primary_sync());
+
+        let misconfigured = CloudKitLibraryDestination {
+            database_scope: CloudKitDatabaseScope::Private,
+            ..shared_test_destination()
+        };
+        assert!(session.bound_to(&misconfigured).is_err());
+    }
+
+    #[test]
+    fn session_expiry_is_read_without_decoding_credentials() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let with_expiry = tempdir.path().join("with.json");
+        std::fs::write(
+            &with_expiry,
+            r#"{"cookies":"opaque","expires_at_unix_seconds":1796700000}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            read_session_expiry(&with_expiry).expect("read"),
+            Some(1_796_700_000)
+        );
+        let without = tempdir.path().join("without.json");
+        std::fs::write(&without, r#"{"cookies":"opaque"}"#).expect("write");
+        assert_eq!(read_session_expiry(&without).expect("read"), None);
+        assert!(read_session_expiry(&tempdir.path().join("missing.json")).is_err());
+    }
 
     #[test]
     fn hashing_file_hashes_exact_streamed_bytes_with_small_reads() {
@@ -6197,6 +7376,7 @@ mod tests {
             cookies: vec![],
             local_time_zone_id: "UTC".to_owned(),
             time_zone_offset_minutes: 0,
+            sharedlibrary_url: None,
         };
         let mut client = PhotosUploadClient::new(RecordingUploadTransport::default());
         let expected_hash = format!("{:x}", Sha256::digest(&bytes));
@@ -6268,6 +7448,7 @@ mod tests {
             cookies: vec![],
             local_time_zone_id: "UTC".to_owned(),
             time_zone_offset_minutes: 0,
+            sharedlibrary_url: None,
         };
         let mut transport = OnceTransport { calls: 0 };
         let error = PhotosUploadClient::new(&mut transport)
@@ -6379,6 +7560,345 @@ mod tests {
         .expect("session should load")
     }
 
+    fn own_account_session_json(dsid: &str, scope: &str, zone: &str, owner: &str) -> String {
+        json!({
+            "dsid": dsid,
+            "ckdatabasews_url": "https://p140-ckdatabasews.icloud.com:443",
+            "database_scope": scope,
+            "zone_name": zone,
+            "owner_record_name": owner,
+            "cloudkit_query_params": [
+                {"name": "clientBuildNumber", "value": "2522Project44"},
+                {"name": "clientMasteringNumber", "value": "2522B2"},
+                {"name": "clientId", "value": "4f0b58d4-ff9d-4dc5-8f0b-9c4efc4fdb27"},
+                {"name": "dsid", "value": dsid},
+                {"name": "remapEnums", "value": "True"},
+                {"name": "getCurrentSyncToken", "value": "True"}
+            ],
+            "cookies": [
+                {"name": "X-APPLE-WEBAUTH-TOKEN", "value": "web-auth-token"}
+            ]
+        })
+        .to_string()
+    }
+
+    /// The only test that registers an own-account identity (it is process-wide).
+    #[test]
+    fn private_scope_shared_sync_is_allowed_only_for_the_registered_owner_account() {
+        let own = "_own-account-test-owner";
+        let zone = "SharedSync-OWNTEST-0000";
+        let shared_private = |owner: Option<&str>| CloudKitLibraryDestination {
+            database_scope: CloudKitDatabaseScope::Private,
+            zone_name: zone.to_string(),
+            owner_record_name: owner.map(str::to_string),
+        };
+        // A non-PrimarySync session cannot register an identity.
+        let not_primary = CloudKitDeleteSession::from_json(&own_account_session_json(
+            "424242",
+            "private",
+            "PrimarySync",
+            own,
+        ))
+        .unwrap();
+        let mut wrong = not_primary.clone();
+        wrong.zone.zone_name = zone.to_string();
+        assert!(own_account_from_session(&wrong).is_err());
+        let identity = own_account_from_session(&not_primary).unwrap();
+        assert_eq!(identity, ("424242".to_string(), own.to_string()));
+        register_own_account(identity.clone()).unwrap();
+        register_own_account(identity).unwrap();
+        assert!(register_own_account(("424242".to_string(), "_someone-else".to_string())).is_err());
+
+        validate_library_destination(&shared_private(Some(own))).unwrap();
+        for owner in [Some("_someone-else"), None] {
+            let error = validate_library_destination(&shared_private(owner)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("SharedSync zones must use the shared")
+            );
+        }
+        // Session binding also requires the same account dsid.
+        let session = CloudKitDeleteSession::from_json(&own_account_session_json(
+            "424242", "private", zone, own,
+        ))
+        .unwrap();
+        assert!(
+            CloudKitDeleteSession::from_json(&own_account_session_json(
+                "999999", "private", zone, own,
+            ))
+            .is_err()
+        );
+        assert!(
+            CloudKitDeleteSession::from_json(&own_account_session_json(
+                "424242",
+                "private",
+                zone,
+                "_someone-else",
+            ))
+            .is_err()
+        );
+        // Binding the account's own PrimarySync session to the owned zone works;
+        // a session from another account cannot be bound to it.
+        let bound = not_primary.bound_to(&shared_private(Some(own))).unwrap();
+        assert_eq!(bound.database_scope, CloudKitDatabaseScope::Private);
+        let mut stranger = not_primary.clone();
+        stranger.dsid = "999999".to_string();
+        assert!(stranger.bound_to(&shared_private(Some(own))).is_err());
+        // Requests for the owned zone go to the private database; any other
+        // SharedSync zone named in a payload still routes to shared scope.
+        let payload = json!({"zoneID": {"zoneName": zone, "ownerRecordName": own}});
+        assert_eq!(
+            payload_database_scope(&payload, &session),
+            CloudKitDatabaseScope::Private
+        );
+        let other = json!({"zoneID": {"zoneName": "SharedSync-OTHER"}});
+        assert_eq!(
+            payload_database_scope(&other, &session),
+            CloudKitDatabaseScope::Shared
+        );
+        // Shared scope keeps working unchanged.
+        validate_library_destination(&CloudKitLibraryDestination {
+            database_scope: CloudKitDatabaseScope::Shared,
+            zone_name: zone.to_string(),
+            owner_record_name: Some(own.to_string()),
+        })
+        .unwrap();
+    }
+
+    fn owned_shared_delete_request(owner: Option<&str>) -> CloudKitDeleteRequest {
+        CloudKitDeleteRequest {
+            record_name: "shared-original".to_string(),
+            record_change_tag: "tag-before".to_string(),
+            database_scope: CloudKitDatabaseScope::Private,
+            zone_name: "SharedSync-OWNTEST-0000".to_string(),
+            owner_record_name: owner.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn delete_response_zone_omitted_only_for_the_accounts_own_private_zones() {
+        let own = "_own-account-test-owner";
+        let no_zone = json!({"recordName": "shared-original"});
+        // Owned SharedSync in private scope: private DB omits zoneID.
+        assert!(delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(Some(own)),
+            Some(own)
+        ));
+        // Not owned by this account, no registered account, or no owner: fail.
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(Some("_someone-else")),
+            Some(own)
+        ));
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(Some(own)),
+            None
+        ));
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &owned_shared_delete_request(None),
+            Some(own)
+        ));
+        // Shared scope never accepts an omitted zoneID.
+        let mut shared_scope = owned_shared_delete_request(Some(own));
+        shared_scope.database_scope = CloudKitDatabaseScope::Shared;
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &shared_scope,
+            Some(own)
+        ));
+        // Some other private custom zone is never implied.
+        let mut other_zone = owned_shared_delete_request(Some(own));
+        other_zone.zone_name = "CustomZone".to_string();
+        assert!(!delete_response_zone_matches(
+            &no_zone,
+            &other_zone,
+            Some(own)
+        ));
+        // PrimarySync keeps its existing behaviour.
+        let mut primary = owned_shared_delete_request(None);
+        primary.zone_name = PRIMARY_SYNC_ZONE.to_string();
+        assert!(delete_response_zone_matches(&no_zone, &primary, Some(own)));
+        // A present zoneID must still name exactly the requested zone and owner.
+        let exact =
+            json!({"zoneID": {"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": own}});
+        assert!(delete_response_zone_matches(
+            &exact,
+            &owned_shared_delete_request(Some(own)),
+            Some(own)
+        ));
+        for zone in [
+            json!({"zoneName": "SharedSync-OTHER", "ownerRecordName": own}),
+            json!({"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": "_someone-else"}),
+            json!({"zoneName": "SharedSync-OWNTEST-0000"}),
+            json!({"zoneName": "PrimarySync", "ownerRecordName": own}),
+            json!("SharedSync-OWNTEST-0000"),
+        ] {
+            assert!(!delete_response_zone_matches(
+                &json!({"zoneID": zone}),
+                &owned_shared_delete_request(Some(own)),
+                Some(own)
+            ));
+        }
+    }
+
+    #[test]
+    fn delete_lookup_description_reports_owner_relation_not_owner_names() {
+        let request = owned_shared_delete_request(Some("_own-account-test-owner"));
+        let described = describe_delete_lookup_record(
+            Some(&json!({
+                "recordName": "shared-original",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "tag-after",
+                "zoneID": {"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": "_someone-else"},
+                "fields": {"isDeleted": {"value": 1}}
+            })),
+            &request,
+        );
+        assert_eq!(described["owner_relation"], "different_owner");
+        assert_eq!(described["zone_name_matches"], true);
+        assert_eq!(described["change_tag_changed"], true);
+        assert!(!described.to_string().contains("_someone-else"));
+        assert!(!described.to_string().contains("_own-account-test-owner"));
+        let absent = describe_delete_lookup_record(None, &request);
+        assert_eq!(absent["present"], false);
+    }
+
+    #[test]
+    fn delete_lookup_treats_omitted_is_deleted_as_live_only_with_unchanged_tag() {
+        let request = CloudKitDeleteBatchRequest {
+            requests: vec![CloudKitDeleteRequest {
+                record_name: "original".to_string(),
+                record_change_tag: "tag-before".to_string(),
+                database_scope: CloudKitDatabaseScope::Private,
+                zone_name: PRIMARY_SYNC_ZONE.to_string(),
+                owner_record_name: None,
+            }],
+        };
+        // Live record: no isDeleted field, same tag -> unconfirmed, never deleted.
+        let live = json!({"records": [{
+            "recordName": "original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-before",
+            "fields": {}
+        }]});
+        let lookup = parse_cloudkit_delete_state_lookup_response(live, &request).unwrap();
+        assert!(lookup.confirmed_deleted.is_empty());
+        assert_eq!(lookup.unconfirmed.len(), 1);
+        // Same with no fields object at all.
+        let bare = json!({"records": [{
+            "recordName": "original",
+            "recordChangeTag": "tag-before"
+        }]});
+        let lookup = parse_cloudkit_delete_state_lookup_response(bare, &request).unwrap();
+        assert!(lookup.confirmed_deleted.is_empty());
+        assert_eq!(lookup.unconfirmed.len(), 1);
+        // Omitted field with a changed tag: error, neither deleted nor retryable.
+        let drifted = json!({"records": [{
+            "recordName": "original",
+            "recordChangeTag": "tag-after",
+            "fields": {}
+        }]});
+        let error = parse_cloudkit_delete_state_lookup_response(drifted, &request).unwrap_err();
+        assert!(error.to_string().contains("missing isDeleted"));
+        // A present but malformed field is still an error.
+        let malformed = json!({"records": [{
+            "recordName": "original",
+            "recordChangeTag": "tag-before",
+            "fields": {"isDeleted": {"type": "INT64"}}
+        }]});
+        assert!(parse_cloudkit_delete_state_lookup_response(malformed, &request).is_err());
+        // The modify response still must confirm isDeleted explicitly.
+        let modify_live = json!({"records": [{
+            "recordName": "original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-after",
+            "fields": {}
+        }]});
+        assert!(parse_cloudkit_delete_batch_response(modify_live, &request).is_err());
+    }
+
+    #[test]
+    fn owned_shared_delete_responses_without_zone_id_confirm_only_exact_deletes() {
+        // Same identity as the only other registering test, so the
+        // process-wide registration never conflicts.
+        let own = "_own-account-test-owner";
+        register_own_account(("424242".to_string(), own.to_string())).unwrap();
+        let request = CloudKitDeleteBatchRequest {
+            requests: vec![owned_shared_delete_request(Some(own))],
+        };
+        let deleted = json!({"records": [{
+            "recordName": "shared-original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-after",
+            "fields": {"isDeleted": {"value": 1}}
+        }]});
+        let outcomes = parse_cloudkit_delete_batch_response(deleted.clone(), &request).unwrap();
+        assert_eq!(outcomes[0].record_name, "shared-original");
+        assert_eq!(outcomes[0].record_change_tag, "tag-after");
+        let lookup = parse_cloudkit_delete_state_lookup_response(deleted, &request).unwrap();
+        assert_eq!(lookup.confirmed_deleted.len(), 1);
+        assert!(lookup.unconfirmed.is_empty());
+
+        // Still not deleted, unchanged tag: unconfirmed, never confirmed.
+        let live = json!({"records": [{
+            "recordName": "shared-original",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "tag-before",
+            "fields": {"isDeleted": {"value": 0}}
+        }]});
+        let lookup = parse_cloudkit_delete_state_lookup_response(live.clone(), &request).unwrap();
+        assert!(lookup.confirmed_deleted.is_empty());
+        assert_eq!(lookup.unconfirmed.len(), 1);
+        assert!(parse_cloudkit_delete_batch_response(live, &request).is_err());
+
+        // isDeleted 1 with the old tag, or a missing isDeleted, still fails.
+        let same_tag = json!({"records": [{
+            "recordName": "shared-original",
+            "recordChangeTag": "tag-before",
+            "fields": {"isDeleted": {"value": 1}}
+        }]});
+        assert!(parse_cloudkit_delete_state_lookup_response(same_tag, &request).is_err());
+        let missing = json!({"records": [{
+            "recordName": "shared-original",
+            "recordChangeTag": "tag-after",
+            "fields": {}
+        }]});
+        assert!(parse_cloudkit_delete_state_lookup_response(missing.clone(), &request).is_err());
+        assert!(parse_cloudkit_delete_batch_response(missing, &request).is_err());
+
+        // A zoneID naming another zone or owner still fails both parsers.
+        for zone in [
+            json!({"zoneName": "SharedSync-OTHER", "ownerRecordName": own}),
+            json!({"zoneName": "SharedSync-OWNTEST-0000", "ownerRecordName": "_someone-else"}),
+        ] {
+            let wrong = json!({"records": [{
+                "recordName": "shared-original",
+                "recordType": "CPLAsset",
+                "recordChangeTag": "tag-after",
+                "zoneID": zone,
+                "fields": {"isDeleted": {"value": 1}}
+            }]});
+            assert!(parse_cloudkit_delete_batch_response(wrong.clone(), &request).is_err());
+            assert!(parse_cloudkit_delete_state_lookup_response(wrong, &request).is_err());
+        }
+
+        // A SharedSync zone owned by someone else never accepts an omitted zoneID.
+        let foreign = CloudKitDeleteBatchRequest {
+            requests: vec![owned_shared_delete_request(Some("_someone-else"))],
+        };
+        let deleted = json!({"records": [{
+            "recordName": "shared-original",
+            "recordChangeTag": "tag-after",
+            "fields": {"isDeleted": {"value": 1}}
+        }]});
+        assert!(parse_cloudkit_delete_batch_response(deleted.clone(), &foreign).is_err());
+        assert!(parse_cloudkit_delete_state_lookup_response(deleted, &foreign).is_err());
+    }
+
     #[test]
     fn delete_lookup_never_authorizes_resend_after_live_change_tag_drift() {
         let request = CloudKitDeleteBatchRequest {
@@ -6406,6 +7926,233 @@ mod tests {
             error,
             UploadError::InvalidCloudKitDeleteLookupResponse(_)
         ));
+    }
+
+    fn recently_deleted_test_destination() -> CloudKitLibraryDestination {
+        CloudKitLibraryDestination::primary_sync()
+    }
+
+    fn recently_deleted_test_record(
+        destination: &CloudKitLibraryDestination,
+        is_deleted: Option<Value>,
+    ) -> Value {
+        let mut fields = Map::new();
+        if let Some(is_deleted) = is_deleted {
+            fields.insert("isDeleted".to_string(), json!({"value": is_deleted}));
+        }
+        json!({
+            "recordName": "asset-record",
+            "recordType": "CPLAsset",
+            "recordChangeTag": "new-tag",
+            "zoneID": destination.zone_id_payload(),
+            "fields": fields,
+        })
+    }
+
+    struct RecentlyDeletedQueryTransport {
+        responses: VecDeque<Value>,
+    }
+
+    impl CloudKitDeleteTransport for RecentlyDeletedQueryTransport {
+        fn post_records_modify(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            _payload: Value,
+        ) -> Result<Value, UploadError> {
+            unreachable!("Recently Deleted tests do not modify records")
+        }
+
+        fn post_records_lookup(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            _payload: Value,
+        ) -> Result<Value, UploadError> {
+            unreachable!("Recently Deleted tests do not look up delete state")
+        }
+    }
+
+    impl CloudKitOriginalAssetReadTransport for RecentlyDeletedQueryTransport {
+        fn post_records_query(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            _payload: Value,
+        ) -> Result<Value, UploadError> {
+            self.responses
+                .pop_front()
+                .ok_or(UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                    "test transport ran out of query responses",
+                ))
+        }
+
+        fn download_resource(
+            &mut self,
+            _session: &CloudKitDeleteSession,
+            _download_url: &Url,
+            _expected_size_bytes: u64,
+        ) -> Result<CloudKitResourceDownload, UploadError> {
+            unreachable!("Recently Deleted tests do not download resources")
+        }
+    }
+
+    #[test]
+    fn recently_deleted_query_marker_only_is_not_a_proof() {
+        let destination = recently_deleted_test_destination();
+        let page = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [], "continuationMarker": "next"}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect("marker-only page should be readable");
+        assert!(page.confirmed.is_empty());
+        assert!(page.unconfirmed.is_empty());
+        assert_eq!(page.continuation_marker.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn recently_deleted_query_missing_marker_is_unconfirmed() {
+        let destination = recently_deleted_test_destination();
+        let page = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [recently_deleted_test_record(&destination, None)]}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect("missing marker should remain parseable");
+        assert!(page.confirmed.is_empty());
+        assert!(page.unconfirmed.contains("asset-record"));
+    }
+
+    #[test]
+    fn recently_deleted_query_false_marker_is_unconfirmed() {
+        let destination = recently_deleted_test_destination();
+        let page = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [recently_deleted_test_record(&destination, Some(json!(false)))]}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect("false marker should remain parseable");
+        assert!(page.confirmed.is_empty());
+        assert!(page.unconfirmed.contains("asset-record"));
+    }
+
+    #[test]
+    fn recently_deleted_query_rejects_false_and_true_duplicate_in_one_page() {
+        let destination = recently_deleted_test_destination();
+        let false_record = recently_deleted_test_record(&destination, Some(json!(false)));
+        let true_record = recently_deleted_test_record(&destination, Some(json!(true)));
+        let error = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [false_record, true_record]}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect_err("contradictory duplicate records must not prove deletion");
+        assert!(matches!(
+            error,
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(_)
+        ));
+    }
+
+    #[test]
+    fn recently_deleted_query_rejects_false_and_true_duplicate_across_pages() {
+        let destination = recently_deleted_test_destination();
+        let mut false_page = recently_deleted_test_record(&destination, Some(json!(false)));
+        let true_page = recently_deleted_test_record(&destination, Some(json!(true)));
+        false_page["recordChangeTag"] = json!("false-tag");
+        let session = valid_delete_session();
+        let request = CloudKitDeleteBatchRequest {
+            requests: vec![CloudKitDeleteRequest {
+                record_name: "asset-record".to_string(),
+                record_change_tag: "old-tag".to_string(),
+                database_scope: destination.database_scope,
+                zone_name: destination.zone_name.clone(),
+                owner_record_name: destination.owner_record_name.clone(),
+            }],
+        };
+        let mut client = CloudKitDeleteClient::new(RecentlyDeletedQueryTransport {
+            responses: VecDeque::from([
+                json!({"records": [false_page], "continuationMarker": "next"}),
+                json!({"records": [true_page]}),
+            ]),
+        });
+        let error = client
+            .lookup_recently_deleted(&session, &request, 0, 200, 2)
+            .expect_err("contradictory records across pages must not prove deletion");
+        assert!(matches!(
+            error,
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(_)
+        ));
+    }
+
+    #[test]
+    fn recently_deleted_query_rejects_unknown_type_for_requested_record() {
+        let destination = recently_deleted_test_destination();
+        let mut record = recently_deleted_test_record(&destination, Some(json!(true)));
+        record["recordType"] = json!("UnexpectedDeletedType");
+        let error = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [record]}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect_err("unknown type for a requested record must not be proof");
+        assert!(matches!(
+            error,
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(_)
+        ));
+    }
+
+    #[test]
+    fn recently_deleted_query_rejects_wrong_zone_and_owner() {
+        let mut destination = recently_deleted_test_destination();
+        let wrong_zone = {
+            let mut record = recently_deleted_test_record(&destination, Some(json!(1)));
+            record["zoneID"]["zoneName"] = json!("SharedSync-wrong");
+            record
+        };
+        let zone_error = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [wrong_zone]}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect_err("wrong zone must not prove an asset");
+        assert!(matches!(
+            zone_error,
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(_)
+        ));
+
+        destination.owner_record_name = Some("owner".to_string());
+        let wrong_owner = recently_deleted_test_record(&destination, Some(json!(1)));
+        let mut wrong_owner = wrong_owner;
+        wrong_owner["zoneID"]["ownerRecordName"] = json!("other-owner");
+        let owner_error = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [wrong_owner]}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect_err("wrong owner must not prove an asset");
+        assert!(matches!(
+            owner_error,
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(_)
+        ));
+    }
+
+    #[test]
+    fn recently_deleted_query_positive_record_proves_exact_destination() {
+        let destination = recently_deleted_test_destination();
+        let page = parse_cloudkit_recently_deleted_query_response(
+            json!({"records": [recently_deleted_test_record(&destination, Some(json!(1)))]}),
+            &destination,
+            &BTreeSet::from(["asset-record".to_string()]),
+        )
+        .expect("positive Recently Deleted record should parse");
+        assert_eq!(page.unconfirmed.len(), 0);
+        let (record_name, proof) = page.confirmed.into_iter().next().expect("proof");
+        assert_eq!(record_name, "asset-record");
+        assert_eq!(proof.database_scope, CloudKitDatabaseScope::Private);
+        assert_eq!(proof.zone_name, "PrimarySync");
+        assert_eq!(proof.owner_record_name, None);
+        assert_eq!(
+            proof.query_record_type,
+            "CPLAssetAndMasterDeletedByExpungedDate"
+        );
     }
 
     fn read_loopback_request(stream: &mut TcpStream) -> Vec<u8> {
@@ -6675,6 +8422,7 @@ mod tests {
                 filename: "source.dng".to_string(),
                 size_bytes: 1,
                 matched_raw_sha256: "raw-sha256".to_string(),
+                raw_resource_count: None,
             },
             output_path: output_path.clone(),
         };
@@ -7015,6 +8763,8 @@ pub enum UploadError {
     InvalidCloudKitDeleteResponse(&'static str),
     #[error("invalid CloudKit delete lookup response: {0}")]
     InvalidCloudKitDeleteLookupResponse(&'static str),
+    #[error("invalid CloudKit Recently Deleted response: {0}")]
+    InvalidCloudKitRecentlyDeletedResponse(&'static str),
     #[error("invalid CloudKit original asset request: {0}")]
     InvalidCloudKitOriginalAssetRequest(&'static str),
     #[error("invalid CloudKit original asset response: {0}")]
@@ -7080,6 +8830,22 @@ pub enum UploadError {
     StreamedHeicSizeMismatch { expected: u64, actual: u64 },
     #[error("streamed HEIC SHA-256 mismatch")]
     StreamedHeicHashMismatch { expected: String, actual: String },
+}
+
+impl UploadError {
+    /// HTTP 421 from iCloud means the authenticated session is not currently
+    /// usable. Retrying the same upload or delete with the same session can
+    /// repeat the side effect or spin forever, so callers must stop and obtain
+    /// a fresh session before attempting another mutation.
+    pub fn is_reauthentication_required(&self) -> bool {
+        matches!(
+            self,
+            Self::UploadHttpStatus {
+                status: 421,
+                operation: _,
+            }
+        )
+    }
 }
 
 #[cfg(test)]
@@ -7211,3 +8977,97 @@ mod batch_reconciliation_performance_tests {
         assert_eq!(page.observation_increments.len(), COUNT);
     }
 }
+
+#[cfg(test)]
+mod shared_library_move_tests {
+    use super::*;
+
+    fn request() -> SharedLibraryMoveRequest {
+        SharedLibraryMoveRequest {
+            origin_destination: CloudKitLibraryDestination {
+                owner_record_name: Some("_primary-owner".to_string()),
+                ..CloudKitLibraryDestination::primary_sync()
+            },
+            target_destination: CloudKitLibraryDestination {
+                database_scope: CloudKitDatabaseScope::Shared,
+                zone_name: "SharedSync-ABC".to_string(),
+                owner_record_name: Some("_owner".to_string()),
+            },
+            origin_cpl_master: "master-1".to_string(),
+            origin_cpl_asset: "asset-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn move_payload_matches_the_shared_library_wire_shape() {
+        let payload = sharedlibrary_move_payload(&request()).unwrap();
+        assert_eq!(payload["originZoneId"]["zoneName"], "PrimarySync");
+        assert_eq!(payload["originZoneId"]["ownerRecordName"], "_primary-owner");
+        assert_eq!(payload["originZoneId"]["zoneType"], "REGULAR_CUSTOM_ZONE");
+        assert_eq!(
+            payload["destinationZoneId"]["zoneType"],
+            "REGULAR_CUSTOM_ZONE"
+        );
+        assert_eq!(payload["destinationZoneId"]["zoneName"], "SharedSync-ABC");
+        assert_eq!(payload["destinationZoneId"]["ownerRecordName"], "_owner");
+        assert_eq!(payload["operations"][0]["originRecordId"], "master-1");
+        assert_eq!(payload["operations"][1]["originRecordId"], "asset-1");
+    }
+
+    #[test]
+    fn move_request_must_go_from_primary_to_an_owned_shared_zone() {
+        let mut backwards = request();
+        std::mem::swap(
+            &mut backwards.origin_destination,
+            &mut backwards.target_destination,
+        );
+        assert!(sharedlibrary_move_payload(&backwards).is_err());
+        let mut ownerless = request();
+        ownerless.target_destination.owner_record_name = None;
+        assert!(sharedlibrary_move_payload(&ownerless).is_err());
+        let mut same = request();
+        same.target_destination = CloudKitLibraryDestination::primary_sync();
+        assert!(sharedlibrary_move_payload(&same).is_err());
+    }
+
+    #[test]
+    fn move_response_requires_both_records_without_errors() {
+        let ok = serde_json::json!({"operations": [
+            {"movedRecord": {"recordType": "CPLMaster", "recordName": "m2", "serverErrorCode": null}},
+            {"movedRecord": {"recordType": "CPLAsset", "recordName": "a2", "serverErrorCode": null}},
+        ]});
+        let outcome = parse_shared_library_move_response(&ok, &request()).unwrap();
+        assert_eq!(outcome.target_cpl_master, "m2");
+        assert_eq!(outcome.target_cpl_asset, "a2");
+
+        let failed = serde_json::json!({"operations": [
+            {"movedRecord": {"recordType": "CPLMaster", "recordName": "m2", "serverErrorCode": "QUOTA"}},
+            {"movedRecord": {"recordType": "CPLAsset", "recordName": "a2", "serverErrorCode": null}},
+        ]});
+        assert!(parse_shared_library_move_response(&failed, &request()).is_err());
+        let one = serde_json::json!({"operations": [
+            {"movedRecord": {"recordType": "CPLAsset", "recordName": "a2", "serverErrorCode": null}},
+        ]});
+        assert!(parse_shared_library_move_response(&one, &request()).is_err());
+        let batch = serde_json::json!({"batchError": {"code": 1}, "operations": []});
+        assert!(parse_shared_library_move_response(&batch, &request()).is_err());
+    }
+
+    #[test]
+    fn sharedlibrary_url_must_be_the_bare_apple_service() {
+        assert!(validate_sharedlibrary_url("https://sharedlibrary.icloud.com").is_ok());
+        for bad in [
+            "http://sharedlibrary.icloud.com",
+            "https://sharedlibrary.example.com",
+            "https://sharedlibrary.icloud.com/x",
+            "https://sharedlibrary.icloud.com?dsid=1",
+            "https://user:pw@sharedlibrary.icloud.com",
+        ] {
+            assert!(validate_sharedlibrary_url(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "upload_delete_wire_tests.rs"]
+mod delete_wire_tests;

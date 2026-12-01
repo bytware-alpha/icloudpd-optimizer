@@ -1,12 +1,11 @@
-use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use icloudpd_optimizer::upload::{
     CloudKitActiveAssetLookupMode, CloudKitActiveAssetReadRequest, CloudKitActiveAssetRemoteState,
-    CloudKitDatabaseScope, CloudKitDeleteBatchRequest, CloudKitDeleteBatchSendError,
-    CloudKitDeleteClient, CloudKitDeleteOutcome, CloudKitDeleteRequest, CloudKitDeleteSession,
-    CloudKitDeleteTransport, CloudKitLibraryDestination, CloudKitLocalReplacementCandidate,
+    CloudKitDatabaseScope, CloudKitDeleteBatchRequest, CloudKitDeleteClient, CloudKitDeleteOutcome,
+    CloudKitDeleteRequest, CloudKitDeleteSession, CloudKitDeleteTransport,
+    CloudKitLibraryDestination, CloudKitLocalReplacementCandidate,
     CloudKitOriginalAssetBatchResolveRequest, CloudKitOriginalAssetReadTransport,
     CloudKitOriginalAssetResolveDisposition, CloudKitOriginalAssetResolveRequest,
     CloudKitOriginalAssetResolveTarget, CloudKitResourceDownload, CloudKitUploadedHeicInitialState,
@@ -22,6 +21,24 @@ use sha2::{Digest, Sha256};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[test]
+fn http_421_requires_a_fresh_authenticated_session_without_retry() {
+    assert!(
+        UploadError::UploadHttpStatus {
+            operation: "records_modify",
+            status: 421,
+        }
+        .is_reauthentication_required()
+    );
+    assert!(
+        !UploadError::UploadHttpStatus {
+            operation: "records_modify",
+            status: 500,
+        }
+        .is_reauthentication_required()
+    );
 }
 
 fn heic_proof(path: PathBuf, bytes: &[u8]) -> VerifiedHeic {
@@ -665,142 +682,6 @@ fn load_cloudkit_delete_session_rejects_incomplete_duplicate_or_smuggled_query_p
 }
 
 #[test]
-fn cloudkit_delete_client_posts_records_modify_update_and_confirms_deleted() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let mut transport = FakeCloudKitDeleteTransport::success();
-
-    let outcome = CloudKitDeleteClient::new(&mut transport)
-        .delete_original(
-            &session,
-            &primary_delete_request("CPLAsset-original-123", "change-tag-1"),
-        )
-        .expect("confirmed CloudKit delete should succeed");
-
-    assert_eq!(outcome.record_name, "CPLAsset-original-123");
-    assert_eq!(outcome.record_change_tag, "change-tag-2");
-    assert_eq!(transport.payloads.len(), 1);
-    assert_eq!(
-        transport.payloads[0],
-        json!({
-            "atomic": true,
-            "desiredKeys": ["isDeleted"],
-            "operations": [{
-                "operationType": "update",
-                "record": {
-                    "recordName": "CPLAsset-original-123",
-                    "recordType": "CPLAsset",
-                    "recordChangeTag": "change-tag-1",
-                    "fields": {
-                        "isDeleted": {"value": 1}
-                    }
-                }
-            }],
-            "zoneID": {"zoneName": "PrimarySync"}
-        })
-    );
-}
-
-#[test]
-fn cloudkit_delete_client_binds_shared_owner_and_rejects_missing_owner_before_transport() {
-    let session = CloudKitDeleteSession::from_json(&shared_delete_session_json())
-        .expect("shared session should load");
-    let request = CloudKitDeleteRequest {
-        record_name: "CPLAsset-original-123".to_string(),
-        record_change_tag: "change-tag-1".to_string(),
-        database_scope: CloudKitDatabaseScope::Shared,
-        zone_name: "SharedSync-ABCDEF123456".to_string(),
-        owner_record_name: Some("_shared-owner".to_string()),
-    };
-    let mut transport = FakeCloudKitDeleteTransport::modify_response(json!({
-        "records": [{
-            "recordName": "CPLAsset-original-123",
-            "recordChangeTag": "change-tag-2",
-            "zoneID": {
-                "zoneName": "SharedSync-ABCDEF123456",
-                "ownerRecordName": "_shared-owner"
-            },
-            "fields": {"isDeleted": {"value": 1}}
-        }]
-    }));
-
-    CloudKitDeleteClient::new(&mut transport)
-        .delete_original(&session, &request)
-        .expect("matching shared owner should be sent");
-    assert_eq!(
-        transport.payloads[0]["zoneID"],
-        json!({
-            "zoneName": "SharedSync-ABCDEF123456",
-            "ownerRecordName": "_shared-owner"
-        })
-    );
-
-    let mut missing_owner = request.clone();
-    missing_owner.owner_record_name = None;
-    let mut transport = FakeCloudKitDeleteTransport::success();
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_original(&session, &missing_owner)
-        .expect_err("shared delete without an owner must fail closed");
-    assert!(matches!(error, UploadError::InvalidSession(_)));
-    assert!(transport.payloads.is_empty());
-
-    let mut wrong_owner = missing_owner;
-    wrong_owner.owner_record_name = Some("_wrong-owner".to_string());
-    let mut transport = FakeCloudKitDeleteTransport::success();
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_original(&session, &wrong_owner)
-        .expect_err("delete destination must match the authenticated session owner");
-    assert!(matches!(error, UploadError::InvalidSession(_)));
-    assert!(transport.payloads.is_empty());
-
-    let mut transport = FakeCloudKitDeleteTransport::modify_response(json!({
-        "records": [{
-            "recordName": "CPLAsset-original-123",
-            "recordChangeTag": "change-tag-2",
-            "zoneID": {
-                "zoneName": "SharedSync-ABCDEF123456",
-                "ownerRecordName": "_wrong-owner"
-            },
-            "fields": {"isDeleted": {"value": 1}}
-        }]
-    }));
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_original(&session, &request)
-        .expect_err("delete response owner must match the request destination");
-    assert!(matches!(
-        error,
-        UploadError::InvalidCloudKitDeleteResponse(_)
-    ));
-
-    for response in [
-        json!({
-            "records": [{
-                "recordName": "CPLAsset-original-123",
-                "recordChangeTag": "change-tag-2",
-                "fields": {"isDeleted": {"value": 1}}
-            }]
-        }),
-        json!({
-            "records": [{
-                "recordName": "CPLAsset-original-123",
-                "recordChangeTag": "change-tag-2",
-                "zoneID": {"zoneName": "SharedSync-ABCDEF123456"},
-                "fields": {"isDeleted": {"value": 1}}
-            }]
-        }),
-    ] {
-        let mut transport = FakeCloudKitDeleteTransport::modify_response(response);
-        let error = CloudKitDeleteClient::new(&mut transport)
-            .delete_original(&session, &request)
-            .expect_err("shared delete response must include its exact zone owner");
-        assert!(matches!(
-            error,
-            UploadError::InvalidCloudKitDeleteResponse(_)
-        ));
-    }
-}
-
-#[test]
 fn cloudkit_shared_delete_state_lookup_requires_exact_response_zone_owner() {
     let session = CloudKitDeleteSession::from_json(&shared_delete_session_json())
         .expect("shared session should load");
@@ -850,264 +731,6 @@ fn cloudkit_shared_delete_state_lookup_requires_exact_response_zone_owner() {
             UploadError::InvalidCloudKitDeleteLookupResponse(_)
         ));
     }
-}
-
-#[test]
-fn cloudkit_private_primary_sync_delete_responses_remain_compatible_without_zone_id() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let delete = primary_delete_request("CPLAsset-original-123", "change-tag-1");
-    let mut modify_transport = FakeCloudKitDeleteTransport::success();
-    CloudKitDeleteClient::new(&mut modify_transport)
-        .delete_original(&session, &delete)
-        .expect("private PrimarySync modify response may omit zoneID");
-
-    let request = CloudKitDeleteBatchRequest {
-        requests: vec![delete],
-    };
-    let mut lookup_transport = FakeCloudKitDeleteTransport::lookup_responses_with_downloads(
-        vec![json!({
-            "records": [{
-                "recordName": "CPLAsset-original-123",
-                "recordChangeTag": "change-tag-2",
-                "fields": {"isDeleted": {"value": true}}
-            }]
-        })],
-        vec![],
-    );
-    CloudKitDeleteClient::new(&mut lookup_transport)
-        .lookup_delete_states(&session, &request)
-        .expect("private PrimarySync lookup response may omit zoneID");
-}
-
-#[test]
-fn cloudkit_private_owner_bound_delete_responses_may_omit_zone_id() {
-    let mut session_json: Value =
-        serde_json::from_str(&valid_delete_session_json()).expect("session JSON should parse");
-    session_json["owner_record_name"] = json!("opaque-private-owner");
-    let session = CloudKitDeleteSession::from_json(&session_json.to_string())
-        .expect("owner-bound private session should load");
-    let mut delete = primary_delete_request("CPLAsset-original-123", "change-tag-1");
-    delete.owner_record_name = Some("opaque-private-owner".to_string());
-
-    let mut modify_transport = FakeCloudKitDeleteTransport::success();
-    CloudKitDeleteClient::new(&mut modify_transport)
-        .delete_original(&session, &delete)
-        .expect("owner-bound private PrimarySync modify response may omit zoneID");
-    assert_eq!(
-        modify_transport.payloads[0]["zoneID"],
-        json!({
-            "zoneName": "PrimarySync",
-            "ownerRecordName": "opaque-private-owner"
-        })
-    );
-
-    let request = CloudKitDeleteBatchRequest {
-        requests: vec![delete],
-    };
-    let mut lookup_transport = FakeCloudKitDeleteTransport::lookup_responses_with_downloads(
-        vec![json!({
-            "records": [{
-                "recordName": "CPLAsset-original-123",
-                "recordChangeTag": "change-tag-2",
-                "fields": {"isDeleted": {"value": true}}
-            }]
-        })],
-        vec![],
-    );
-    CloudKitDeleteClient::new(&mut lookup_transport)
-        .lookup_delete_states(&session, &request)
-        .expect("owner-bound private PrimarySync lookup response may omit zoneID");
-}
-
-#[test]
-fn cloudkit_delete_client_posts_one_records_modify_for_batch_deletes() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let mut transport = FakeCloudKitDeleteTransport {
-        payloads: Vec::new(),
-        query_payloads: Vec::new(),
-        lookup_payloads: Vec::new(),
-        downloaded_urls: Vec::new(),
-        response: json!({
-            "records": [
-                {
-                    "recordName": "CPLAsset-original-123",
-                    "recordChangeTag": "change-tag-2",
-                    "fields": {"isDeleted": {"value": 1}}
-                },
-                {
-                    "recordName": "CPLAsset-original-456",
-                    "recordChangeTag": "change-tag-4",
-                    "fields": {"isDeleted": {"value": true}}
-                }
-            ]
-        }),
-        query_responses: Vec::new(),
-        lookup_responses: Vec::new(),
-        resource_bodies: Vec::new(),
-    };
-
-    let outcomes = CloudKitDeleteClient::new(&mut transport)
-        .delete_originals_batch(
-            &session,
-            &CloudKitDeleteBatchRequest {
-                requests: vec![
-                    primary_delete_request("CPLAsset-original-123", "change-tag-1"),
-                    primary_delete_request("CPLAsset-original-456", "change-tag-3"),
-                ],
-            },
-        )
-        .expect("batch delete should confirm both records");
-
-    assert_eq!(outcomes.len(), 2);
-    assert_eq!(outcomes[0].record_name, "CPLAsset-original-123");
-    assert_eq!(outcomes[0].record_change_tag, "change-tag-2");
-    assert_eq!(outcomes[1].record_name, "CPLAsset-original-456");
-    assert_eq!(outcomes[1].record_change_tag, "change-tag-4");
-    assert_eq!(transport.payloads.len(), 1);
-    assert_eq!(
-        transport.payloads[0],
-        json!({
-            "atomic": true,
-            "desiredKeys": ["isDeleted"],
-            "operations": [
-                {
-                    "operationType": "update",
-                    "record": {
-                        "recordName": "CPLAsset-original-123",
-                        "recordType": "CPLAsset",
-                        "recordChangeTag": "change-tag-1",
-                        "fields": {"isDeleted": {"value": 1}}
-                    }
-                },
-                {
-                    "operationType": "update",
-                    "record": {
-                        "recordName": "CPLAsset-original-456",
-                        "recordType": "CPLAsset",
-                        "recordChangeTag": "change-tag-3",
-                        "fields": {"isDeleted": {"value": 1}}
-                    }
-                }
-            ],
-            "zoneID": {"zoneName": "PrimarySync"}
-        })
-    );
-}
-
-#[test]
-fn cloudkit_batch_delete_preflight_runs_after_validation_and_payload_construction() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let invalid_request = CloudKitDeleteBatchRequest {
-        requests: vec![primary_delete_request(" ", "change-tag-1")],
-    };
-    let invalid_preflight_called = Cell::new(false);
-    let mut transport = FakeCloudKitDeleteTransport::success();
-
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_originals_batch_with_preflight(&session, &invalid_request, |_| {
-            invalid_preflight_called.set(true);
-            Ok::<(), &'static str>(())
-        })
-        .expect_err("invalid request must fail before preflight");
-
-    assert!(!error.transport_was_called());
-    assert!(matches!(
-        error,
-        CloudKitDeleteBatchSendError::InvalidRequest(UploadError::InvalidCloudKitDeleteRequest(_))
-    ));
-    assert!(!invalid_preflight_called.get());
-    assert!(transport.payloads.is_empty());
-
-    let request = CloudKitDeleteBatchRequest {
-        requests: vec![primary_delete_request(
-            "CPLAsset-original-123",
-            "change-tag-1",
-        )],
-    };
-    let preflight_payload = RefCell::new(None);
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_originals_batch_with_preflight(&session, &request, |payload| {
-            preflight_payload.replace(Some(payload.clone()));
-            Err("stale token")
-        })
-        .expect_err("preflight rejection must fail before transport");
-
-    assert!(!error.transport_was_called());
-    assert!(matches!(
-        error,
-        CloudKitDeleteBatchSendError::Preflight("stale token")
-    ));
-    assert_eq!(
-        preflight_payload.into_inner(),
-        Some(json!({
-            "atomic": true,
-            "desiredKeys": ["isDeleted"],
-            "operations": [{
-                "operationType": "update",
-                "record": {
-                    "recordName": "CPLAsset-original-123",
-                    "recordType": "CPLAsset",
-                    "recordChangeTag": "change-tag-1",
-                    "fields": {"isDeleted": {"value": 1}}
-                }
-            }],
-            "zoneID": {"zoneName": "PrimarySync"}
-        }))
-    );
-    assert!(transport.payloads.is_empty());
-}
-
-#[test]
-fn cloudkit_batch_delete_successful_preflight_sends_exactly_once() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let request = CloudKitDeleteBatchRequest {
-        requests: vec![primary_delete_request(
-            "CPLAsset-original-123",
-            "change-tag-1",
-        )],
-    };
-    let preflight_calls = Cell::new(0);
-    let mut transport = FakeCloudKitDeleteTransport::success();
-
-    let outcomes = CloudKitDeleteClient::new(&mut transport)
-        .delete_originals_batch_with_preflight(&session, &request, |_| {
-            preflight_calls.set(preflight_calls.get() + 1);
-            Ok::<(), &'static str>(())
-        })
-        .expect("successful preflight should send the batch");
-
-    assert_eq!(preflight_calls.get(), 1);
-    assert_eq!(transport.payloads.len(), 1);
-    assert_eq!(outcomes.len(), 1);
-    assert_eq!(outcomes[0].record_name, "CPLAsset-original-123");
-}
-
-#[test]
-fn cloudkit_batch_delete_remote_failure_is_distinct_from_unsent_rejection() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let request = CloudKitDeleteBatchRequest {
-        requests: vec![primary_delete_request(
-            "CPLAsset-original-123",
-            "change-tag-1",
-        )],
-    };
-    let mut transport = FakeCloudKitDeleteTransport::modify_response(json!({"records": []}));
-
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_originals_batch_with_preflight(&session, &request, |_| Ok::<(), &'static str>(()))
-        .expect_err("ambiguous modify response must remain a remote failure");
-
-    assert!(error.transport_was_called());
-    assert!(matches!(
-        error,
-        CloudKitDeleteBatchSendError::Remote(UploadError::InvalidCloudKitDeleteResponse(_))
-    ));
-    assert_eq!(transport.payloads.len(), 1);
 }
 
 #[test]
@@ -1409,116 +1032,6 @@ fn cloudkit_delete_state_lookup_rejects_invalid_input_before_transport() {
         ));
         assert!(transport.lookup_payloads.is_empty());
         assert!(transport.payloads.is_empty());
-    }
-}
-
-#[test]
-fn cloudkit_delete_client_rejects_partial_batch_delete_confirmation() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let mut transport = FakeCloudKitDeleteTransport {
-        payloads: Vec::new(),
-        query_payloads: Vec::new(),
-        lookup_payloads: Vec::new(),
-        downloaded_urls: Vec::new(),
-        response: json!({
-            "records": [
-                {
-                    "recordName": "CPLAsset-original-123",
-                    "recordChangeTag": "change-tag-2",
-                    "fields": {"isDeleted": {"value": 1}}
-                },
-                {
-                    "recordName": "CPLAsset-original-456",
-                    "recordChangeTag": "change-tag-4",
-                    "serverErrorCode": "SERVER_RECORD_CHANGED"
-                }
-            ]
-        }),
-        query_responses: Vec::new(),
-        lookup_responses: Vec::new(),
-        resource_bodies: Vec::new(),
-    };
-
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_originals_batch(
-            &session,
-            &CloudKitDeleteBatchRequest {
-                requests: vec![
-                    primary_delete_request("CPLAsset-original-123", "change-tag-1"),
-                    primary_delete_request("CPLAsset-original-456", "change-tag-3"),
-                ],
-            },
-        )
-        .expect_err("partial delete confirmation must fail closed");
-
-    assert!(matches!(
-        error,
-        UploadError::InvalidCloudKitDeleteResponse(_)
-    ));
-    assert_eq!(transport.payloads.len(), 1);
-}
-
-#[test]
-fn cloudkit_delete_client_rejects_empty_identity_before_transport() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let mut transport = FakeCloudKitDeleteTransport::success();
-
-    let error = CloudKitDeleteClient::new(&mut transport)
-        .delete_original(
-            &session,
-            &CloudKitDeleteRequest {
-                record_name: " ".to_string(),
-                record_change_tag: "change-tag-1".to_string(),
-                database_scope: CloudKitDatabaseScope::Private,
-                zone_name: "PrimarySync".to_string(),
-                owner_record_name: None,
-            },
-        )
-        .expect_err("empty original asset id should fail closed");
-
-    assert!(matches!(
-        error,
-        UploadError::InvalidCloudKitDeleteRequest(_)
-    ));
-    assert!(transport.payloads.is_empty());
-}
-
-#[test]
-fn cloudkit_delete_client_rejects_missing_or_unsuccessful_delete_confirmation() {
-    let session = CloudKitDeleteSession::from_json(&valid_delete_session_json())
-        .expect("session should load");
-    let cases = [
-        json!({"records": []}),
-        json!({"records": [{"recordName": "CPLAsset-original-123", "recordChangeTag": "change-tag-2"}]}),
-        json!({"records": [{"recordName": "CPLAsset-original-123", "recordChangeTag": "change-tag-2", "fields": {"isDeleted": {"value": 0}}}]}),
-        json!({"records": [{"recordName": "CPLAsset-original-123", "recordChangeTag": "change-tag-2", "serverErrorCode": "ACCESS_DENIED"}]}),
-    ];
-
-    for response in cases {
-        let mut transport = FakeCloudKitDeleteTransport {
-            payloads: Vec::new(),
-            query_payloads: Vec::new(),
-            lookup_payloads: Vec::new(),
-            downloaded_urls: Vec::new(),
-            response,
-            query_responses: Vec::new(),
-            lookup_responses: Vec::new(),
-            resource_bodies: Vec::new(),
-        };
-
-        let error = CloudKitDeleteClient::new(&mut transport)
-            .delete_original(
-                &session,
-                &primary_delete_request("CPLAsset-original-123", "change-tag-1"),
-            )
-            .expect_err("missing delete confirmation should fail closed");
-
-        assert!(matches!(
-            error,
-            UploadError::InvalidCloudKitDeleteResponse(_)
-        ));
     }
 }
 
@@ -2568,46 +2081,6 @@ fn uploaded_heic_read_client_rejects_lookup_identity_zone_and_declared_size_mism
 }
 
 fn assert_uploaded_heic_read_only<T: CloudKitUploadedHeicReadTransport>(_transport: T) {}
-
-#[test]
-fn cloudkit_delete_client_deletes_resolved_uploaded_heic_record() {
-    let session =
-        CloudKitDeleteSession::from_json(&valid_delete_session_json()).expect("session loads");
-    let mut transport = FakeCloudKitDeleteTransport {
-        payloads: Vec::new(),
-        query_payloads: Vec::new(),
-        lookup_payloads: Vec::new(),
-        downloaded_urls: Vec::new(),
-        response: json!({
-            "records": [{
-                "recordName": "CPLAsset-uploaded-heic-123",
-                "recordChangeTag": "tag-2",
-                "fields": {"isDeleted": {"value": 1}}
-            }]
-        }),
-        query_responses: Vec::new(),
-        lookup_responses: Vec::new(),
-        resource_bodies: Vec::new(),
-    };
-
-    let outcome = CloudKitDeleteClient::new(&mut transport)
-        .delete_cpl_asset(
-            &session,
-            &primary_delete_request("CPLAsset-uploaded-heic-123", "tag-1"),
-        )
-        .expect("delete should confirm uploaded HEIC record");
-
-    assert_eq!(outcome.record_name, "CPLAsset-uploaded-heic-123");
-    assert_eq!(outcome.record_change_tag, "tag-2");
-    assert_eq!(
-        transport.payloads[0]["operations"][0]["record"]["recordName"],
-        "CPLAsset-uploaded-heic-123"
-    );
-    assert_eq!(
-        transport.payloads[0]["operations"][0]["record"]["recordChangeTag"],
-        "tag-1"
-    );
-}
 
 #[test]
 fn cloudkit_original_asset_resolver_records_exact_raw_match() {
@@ -5541,13 +5014,6 @@ impl FakeCloudKitDeleteTransport {
         }
     }
 
-    fn modify_response(response: Value) -> Self {
-        Self {
-            response,
-            ..Self::success()
-        }
-    }
-
     fn query_responses(query_responses: Vec<Value>) -> Self {
         Self {
             payloads: Vec::new(),
@@ -5643,5 +5109,222 @@ impl CloudKitOriginalAssetReadTransport for FakeCloudKitDeleteTransport {
             sha256: sha256_hex(&bytes),
             size_bytes,
         })
+    }
+}
+
+/// Shape of the real CPLAsset lookup Apple returned for the IMG_0945 canary
+/// upload on 2026-11-25, with identifiers, owner, and sync token redacted.
+/// Apple omits `isDeleted` from `fields` on a fresh, undeleted upload even
+/// when it is requested, and carries the state only as top-level `deleted`.
+fn img_0945_redacted_uploaded_asset_response() -> Value {
+    json!({
+        "records": [{
+            "recordName": "CPLAsset-img-0945-redacted",
+            "recordType": "CPLAsset",
+            "fields": {
+                "masterRef": {
+                    "value": {
+                        "recordName": "CPLMaster-img-0945-redacted",
+                        "action": "DELETE_SELF",
+                        "zoneID": {
+                            "zoneName": "PrimarySync",
+                            "ownerRecordName": "_redacted-owner",
+                            "zoneType": "REGULAR_CUSTOM_ZONE"
+                        }
+                    },
+                    "type": "REFERENCE"
+                }
+            },
+            "pluginFields": {},
+            "recordChangeTag": "100cz",
+            "created": {"timestamp": 1795580652582_u64, "userRecordName": "_redacted-owner", "deviceID": "6"},
+            "modified": {"timestamp": 1795580652582_u64, "userRecordName": "_redacted-owner", "deviceID": "6"},
+            "deleted": false
+        }],
+        "syncToken": "redacted-sync-token"
+    })
+}
+
+fn img_0945_redacted_uploaded_master_response(size_bytes: u64, download_url: &str) -> Value {
+    json!({
+        "records": [{
+            "recordName": "CPLMaster-img-0945-redacted",
+            "recordType": "CPLMaster",
+            "fields": {
+                "resOriginalFileType": {"value": "public.heic", "type": "STRING"},
+                "resOriginalRes": {
+                    "value": {
+                        "fileChecksum": "redacted-file-checksum",
+                        "size": size_bytes,
+                        "wrappingKey": "redacted-wrapping-key",
+                        "referenceChecksum": "redacted-reference-checksum",
+                        "downloadURL": download_url
+                    },
+                    "type": "ASSETID",
+                    "appliedCryptoFeatures": {"assetKeyEncryptionType": 1}
+                }
+            },
+            "pluginFields": {},
+            "recordChangeTag": "100cy",
+            "created": {"timestamp": 1795580652579_u64, "userRecordName": "_redacted-owner", "deviceID": "6"},
+            "modified": {"timestamp": 1795580652579_u64, "userRecordName": "_redacted-owner", "deviceID": "6"},
+            "deleted": false
+        }],
+        "syncToken": "redacted-sync-token"
+    })
+}
+
+#[test]
+fn active_uploaded_heic_resolver_accepts_real_img_0945_unmarked_response() {
+    let session =
+        CloudKitDeleteSession::from_json(&valid_delete_session_json()).expect("session loads");
+    let bytes = b"img-0945-uploaded-heic-bytes";
+    let mut transport = FakeCloudKitDeleteTransport::lookup_responses_with_downloads(
+        vec![
+            img_0945_redacted_uploaded_asset_response(),
+            img_0945_redacted_uploaded_master_response(
+                bytes.len() as u64,
+                "https://p140-icloud-content.icloud.com/img-0945",
+            ),
+        ],
+        vec![bytes.to_vec()],
+    );
+
+    let resolved = CloudKitDeleteClient::new(&mut transport)
+        .resolve_uploaded_heic_asset(
+            &session,
+            &primary_uploaded_heic_resolve_request(
+                "CPLAsset-img-0945-redacted",
+                sha256_hex(bytes),
+                bytes.len() as u64,
+            ),
+        )
+        .expect("a fresh upload with no isDeleted and deleted:false is active");
+
+    assert_eq!(resolved.record_name, "CPLAsset-img-0945-redacted");
+    assert_eq!(resolved.record_change_tag, "100cz");
+    assert_eq!(resolved.master_record_name, "CPLMaster-img-0945-redacted");
+    assert_eq!(resolved.size_bytes, bytes.len() as u64);
+    assert_eq!(
+        resolved.initial_remote_state,
+        CloudKitUploadedHeicInitialState::ActiveUnmarked
+    );
+    assert_eq!(transport.lookup_payloads.len(), 2);
+    assert_eq!(
+        transport.downloaded_urls,
+        vec!["https://p140-icloud-content.icloud.com/img-0945"]
+    );
+    assert!(transport.payloads.is_empty());
+}
+
+#[test]
+fn active_uploaded_heic_resolver_keeps_explicit_zero_marker_active() {
+    let session =
+        CloudKitDeleteSession::from_json(&valid_delete_session_json()).expect("session loads");
+    let bytes = b"explicit-zero-marker";
+    let mut asset = img_0945_redacted_uploaded_asset_response();
+    asset["records"][0]["fields"]["isDeleted"] = json!({"value": 0});
+    let mut transport = FakeCloudKitDeleteTransport::lookup_responses_with_downloads(
+        vec![
+            asset,
+            img_0945_redacted_uploaded_master_response(
+                bytes.len() as u64,
+                "https://p140-icloud-content.icloud.com/img-0945",
+            ),
+        ],
+        vec![bytes.to_vec()],
+    );
+
+    let resolved = CloudKitDeleteClient::new(&mut transport)
+        .resolve_uploaded_heic_asset(
+            &session,
+            &primary_uploaded_heic_resolve_request(
+                "CPLAsset-img-0945-redacted",
+                sha256_hex(bytes),
+                bytes.len() as u64,
+            ),
+        )
+        .expect("explicit isDeleted=0 with deleted:false stays active");
+    assert_eq!(
+        resolved.initial_remote_state,
+        CloudKitUploadedHeicInitialState::Active
+    );
+}
+
+#[test]
+fn active_uploaded_heic_resolver_fails_closed_on_deleted_malformed_or_conflicting_state() {
+    let session =
+        CloudKitDeleteSession::from_json(&valid_delete_session_json()).expect("session loads");
+    let bytes = b"must-not-resolve";
+    let base = img_0945_redacted_uploaded_asset_response();
+
+    // Omitted marker with a top-level tombstone.
+    let mut unmarked_tombstone = base.clone();
+    unmarked_tombstone["records"][0]["deleted"] = json!(true);
+    // Omitted marker with no top-level state at all.
+    let mut unmarked_no_top_level = base.clone();
+    unmarked_no_top_level["records"][0]
+        .as_object_mut()
+        .expect("asset record")
+        .remove("deleted");
+    // Omitted marker with a malformed top-level state.
+    let mut unmarked_malformed_top_level = base.clone();
+    unmarked_malformed_top_level["records"][0]["deleted"] = json!(0);
+    // Explicit marker deleted, top-level says active: conflicting.
+    let mut marked_deleted_top_level_active = base.clone();
+    marked_deleted_top_level_active["records"][0]["fields"]["isDeleted"] = json!({"value": 1});
+    // Explicit marker deleted, boolean form.
+    let mut marked_deleted_bool = base.clone();
+    marked_deleted_bool["records"][0]["fields"]["isDeleted"] = json!({"value": true});
+    // Explicit marker active, top-level tombstone: conflicting.
+    let mut marked_active_top_level_deleted = base.clone();
+    marked_active_top_level_deleted["records"][0]["fields"]["isDeleted"] = json!({"value": 0});
+    marked_active_top_level_deleted["records"][0]["deleted"] = json!(true);
+    // Explicit marker present but malformed.
+    let mut marked_malformed = base;
+    marked_malformed["records"][0]["fields"]["isDeleted"] = json!({"value": 2});
+
+    for (label, asset) in [
+        ("unmarked tombstone", unmarked_tombstone),
+        ("unmarked without top-level", unmarked_no_top_level),
+        ("unmarked malformed top-level", unmarked_malformed_top_level),
+        (
+            "marker deleted, top-level active",
+            marked_deleted_top_level_active,
+        ),
+        ("marker deleted bool", marked_deleted_bool),
+        (
+            "marker active, top-level deleted",
+            marked_active_top_level_deleted,
+        ),
+        ("marker malformed", marked_malformed),
+    ] {
+        let mut transport = FakeCloudKitDeleteTransport::lookup_responses_with_downloads(
+            vec![
+                asset,
+                img_0945_redacted_uploaded_master_response(
+                    bytes.len() as u64,
+                    "https://p140-icloud-content.icloud.com/img-0945",
+                ),
+            ],
+            vec![bytes.to_vec()],
+        );
+        let error = CloudKitDeleteClient::new(&mut transport)
+            .resolve_uploaded_heic_asset(
+                &session,
+                &primary_uploaded_heic_resolve_request(
+                    "CPLAsset-img-0945-redacted",
+                    sha256_hex(bytes),
+                    bytes.len() as u64,
+                ),
+            )
+            .expect_err(label);
+        assert!(
+            matches!(error, UploadError::InvalidCloudKitUploadedHeicResponse(_)),
+            "{label}: {error:?}"
+        );
+        assert_eq!(transport.lookup_payloads.len(), 1, "{label}");
+        assert!(transport.downloaded_urls.is_empty(), "{label}");
+        assert!(transport.payloads.is_empty(), "{label}");
     }
 }

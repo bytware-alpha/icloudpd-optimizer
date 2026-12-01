@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Replace placeholders with XML-escaped local configuration values before installing. -->
+<plist version="1.0"><dict>
+    <key>Label</key>
+    <string>com.icloudpd-optimizer.audit-deleted</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__RECOVERY_SCRIPT_DIR__/audit_deleted.py</string>
+        <string>--nas-root</string>
+        <string>__NAS_MOUNT__</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>300</integer>
+    <key>ProcessType</key><string>Background</string>
+    <key>StandardOutPath</key>
+    <string>__RECOVERY_LOG_DIR__/audit-deleted.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__RECOVERY_LOG_DIR__/audit-deleted.stderr.log</string>
+</dict></plist>

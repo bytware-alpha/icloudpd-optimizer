@@ -1,10 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, Metadata};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(not(unix))]
+use std::time::UNIX_EPOCH;
 
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::adjusted_source::{
@@ -20,8 +28,9 @@ use crate::proof::{
     prove_nas_raw_with_min_age_seconds_and_fingerprint,
 };
 use crate::upload::{
-    CloudKitDatabaseScope, CloudKitDeleteOutcome, CloudKitDeleteRequest, CloudKitDeleteSession,
-    CloudKitLibraryDestination, CloudKitUploadedHeicAsset, CloudKitUploadedHeicReadClient,
+    CLOUDKIT_RECENTLY_DELETED_QUERY_RECORD_TYPE, CloudKitDatabaseScope, CloudKitDeleteOutcome,
+    CloudKitDeleteRequest, CloudKitDeleteSession, CloudKitLibraryDestination,
+    CloudKitRecentlyDeletedProof, CloudKitUploadedHeicAsset, CloudKitUploadedHeicReadClient,
     CloudKitUploadedHeicReadTransport, CloudKitUploadedHeicResolveRequest, UploadError,
     validate_library_destination,
 };
@@ -358,6 +367,11 @@ pub struct OriginalAssetProof {
     pub filename: String,
     pub size_bytes: u64,
     pub matched_raw_sha256: String,
+    /// RAW-typed resources on the original asset and master (`resOriginal`,
+    /// `resOriginalAlt`, ...). Deleting the asset deletes all of them, so a
+    /// delete needs every one hashed locally; unknown means no delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_resource_count: Option<u32>,
 }
 
 fn primary_sync_zone_name() -> String {
@@ -436,6 +450,7 @@ struct PreDeleteFacts {
 
 struct LiveDeleteFacts {
     raw_fingerprint: RawFileFingerprint,
+    raw_sha256: String,
 }
 
 struct DeleteEligibilityValidationFacts<'a> {
@@ -455,6 +470,8 @@ pub struct DeleteExecutionProof {
     pub deleted_record_name: String,
     pub confirmed_deleted_change_tag: String,
     pub uploaded_heic_asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recently_deleted_proof: Option<CloudKitRecentlyDeletedProof>,
 }
 
 #[must_use = "a prevalidated delete must be consumed when recording the CloudKit outcome"]
@@ -466,12 +483,53 @@ pub struct PrevalidatedDelete {
     uploaded_heic_asset_id: String,
     proofs: BTreeMap<String, Value>,
     raw_fingerprint: RawFileFingerprint,
+    raw_sha256: String,
     validated_at: SystemTime,
+    checks: crate::delete_authority::ChainChecks,
 }
 
 impl PrevalidatedDelete {
     pub fn asset_id(&self) -> &str {
         &self.asset_id
+    }
+
+    /// The stored-proof links that were checked to build this token.
+    pub fn chain_checks(&self) -> crate::delete_authority::ChainChecks {
+        self.checks
+    }
+
+    pub fn uploaded_heic_asset_id(&self) -> &str {
+        &self.uploaded_heic_asset_id
+    }
+
+    /// The mirror proof exactly as validated for this token.
+    pub fn mirror_proof(&self) -> Result<IcloudpdLocalMirrorProof, WorkflowError> {
+        self.snapshot_proof(ICLOUDPD_LOCAL_MIRROR_PROOF)
+    }
+
+    /// The uploaded HEIC hash exactly as validated for this token.
+    pub fn uploaded_heic_sha256(&self) -> Result<String, WorkflowError> {
+        Ok(self
+            .snapshot_proof::<UploadProof>(UPLOAD_PROOF)?
+            .uploaded_heic_sha256)
+    }
+
+    fn snapshot_proof<T: DeserializeOwned>(
+        &self,
+        proof_key: &'static str,
+    ) -> Result<T, WorkflowError> {
+        let value = self
+            .proofs
+            .get(proof_key)
+            .ok_or_else(|| WorkflowError::MissingProof {
+                asset_id: self.asset_id.clone(),
+                proof_key: proof_key.to_string(),
+            })?;
+        serde_json::from_value(value.clone()).map_err(|source| WorkflowError::ProofDecode {
+            asset_id: self.asset_id.clone(),
+            proof_key,
+            source,
+        })
     }
 
     pub fn request(&self) -> &CloudKitDeleteRequest {
@@ -496,12 +554,14 @@ impl PrevalidatedDelete {
         validate_prevalidated_delete_freshness(&self.asset_id, self.validated_at, max_age, now)
     }
 
-    /// Rechecks the RAW path fingerprint immediately before issuing the CloudKit delete.
+    /// Rechecks the RAW path fingerprint and bytes immediately before issuing
+    /// the CloudKit delete.
     pub fn validate_live_raw(&self, max_age: Duration) -> Result<(), WorkflowError> {
         self.validate_live_raw_at(max_age, SystemTime::now())
     }
 
-    /// Rechecks the RAW path fingerprint at a supplied time for deterministic tests.
+    /// Rechecks the RAW path fingerprint and bytes at a supplied time for
+    /// deterministic tests.
     pub fn validate_live_raw_at(
         &self,
         max_age: Duration,
@@ -514,6 +574,13 @@ impl PrevalidatedDelete {
             return Err(WorkflowError::PrevalidatedDeleteStale {
                 asset_id: self.asset_id.clone(),
                 field: "raw_fingerprint".to_string(),
+            });
+        }
+        let actual_sha256 = hash_live_raw_stably(&self.raw_path, &self.raw_fingerprint)?;
+        if actual_sha256 != self.raw_sha256 {
+            return Err(WorkflowError::PrevalidatedDeleteStale {
+                asset_id: self.asset_id.clone(),
+                field: "raw_sha256".to_string(),
             });
         }
         Ok(())
@@ -1169,20 +1236,20 @@ pub fn ensure_upload_dispatch_allowed(
 ) -> Result<VerifiedHeic, WorkflowError> {
     let record = manifest.get(asset_id)?;
     ensure_remote_mutation_allowed_record(record)?;
-    if record
-        .proofs
-        .contains_key(crate::photos_import_handoff::PHOTOS_IMPORT_HANDOFF_PROOF)
-    {
-        return Err(WorkflowError::PhotosImportHandoffPending {
-            asset_id: asset_id.to_string(),
-        });
-    }
     if record.proofs.contains_key(UPLOAD_PROOF) {
         return Err(WorkflowError::UploadAlreadyRecorded {
             asset_id: asset_id.to_string(),
         });
     }
     upload_ready_heic_proof(manifest, asset_id)
+}
+
+/// The original's capture time: the NAS mtime icloudpd set from the
+/// record's `assetDate`, matched against it when the original was resolved.
+pub fn source_capture_unix_seconds(manifest: &Manifest, asset_id: &str) -> Option<u64> {
+    stored_proof::<SourceAgeProof>(manifest, asset_id, SOURCE_AGE_PROOF)
+        .ok()
+        .map(|proof| proof.source_captured_unix_seconds)
 }
 
 pub fn upload_ready_heic_proof(
@@ -1294,10 +1361,25 @@ pub fn verify_remote_readback<T: CloudKitUploadedHeicReadTransport>(
     session: &CloudKitDeleteSession,
     transport: &mut T,
 ) -> Result<(), WorkflowError> {
+    verify_remote_readback_into(manifest, asset_id, session, transport, None)
+}
+
+/// Readback that, with `sink`, also writes the hash-checked bytes there (the
+/// targeted per-photo HEIC pull). The proof is recorded only on a full match.
+pub fn verify_remote_readback_into<T: CloudKitUploadedHeicReadTransport>(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    session: &CloudKitDeleteSession,
+    transport: &mut T,
+    sink: Option<&mut std::fs::File>,
+) -> Result<(), WorkflowError> {
     let request = uploaded_heic_delete_request(manifest, asset_id)?;
-    let resolved = CloudKitUploadedHeicReadClient::new(&mut *transport)
-        .resolve_uploaded_heic_asset(session, &request)
-        .map_err(WorkflowError::RemoteReadback)?;
+    let mut client = CloudKitUploadedHeicReadClient::new(&mut *transport);
+    let resolved = match sink {
+        Some(sink) => client.resolve_uploaded_heic_asset_into(session, &request, sink),
+        None => client.resolve_uploaded_heic_asset(session, &request),
+    }
+    .map_err(WorkflowError::RemoteReadback)?;
     record_remote_readback(manifest, asset_id, &resolved)
 }
 
@@ -1481,6 +1563,25 @@ pub fn mark_delete_eligible<'a>(
         .map_err(WorkflowError::Manifest)
 }
 
+/// Deleting the original asset deletes every resource on it. Refuse unless
+/// the uploaded HEIC was read back from iCloud and the original carries
+/// exactly one RAW resource, the one hashed locally. A paired RAW on
+/// `resOriginalAlt`, or an unknown count, blocks the delete.
+fn require_delete_safe_original(manifest: &Manifest, asset_id: &str) -> Result<(), WorkflowError> {
+    let original = stored_proof::<OriginalAssetProof>(manifest, asset_id, ORIGINAL_ASSET_PROOF)?;
+    let reason = if !remote_readback_is_verified(manifest, asset_id)? {
+        "the uploaded HEIC has no matching remote readback"
+    } else if original.raw_resource_count != Some(1) {
+        "the original has RAW resources that are not all hashed locally"
+    } else {
+        return Ok(());
+    };
+    Err(WorkflowError::DeleteNotSafe {
+        asset_id: asset_id.to_string(),
+        reason,
+    })
+}
+
 pub fn approve_delete<'a>(
     manifest: &'a mut Manifest,
     asset_id: &str,
@@ -1505,6 +1606,7 @@ pub fn approve_delete<'a>(
 
     let facts = validate_pre_delete_facts(manifest, asset_id)?;
     validate_delete_eligibility_chain(manifest, asset_id, &facts)?;
+    require_delete_safe_original(manifest, asset_id)?;
 
     let proof = delete_approval_proof(operator, &facts);
     transition_with_proof(
@@ -1520,6 +1622,15 @@ pub fn record_delete_execution<'a>(
     manifest: &'a mut Manifest,
     asset_id: &str,
     outcome: CloudKitDeleteOutcome,
+) -> Result<&'a AssetRecord, WorkflowError> {
+    record_delete_execution_with_recently_deleted_proof(manifest, asset_id, outcome, None)
+}
+
+pub fn record_delete_execution_with_recently_deleted_proof<'a>(
+    manifest: &'a mut Manifest,
+    asset_id: &str,
+    outcome: CloudKitDeleteOutcome,
+    recently_deleted_proof: Option<CloudKitRecentlyDeletedProof>,
 ) -> Result<&'a AssetRecord, WorkflowError> {
     ensure_remote_mutation_allowed(manifest, asset_id)?;
     let record = manifest.get(asset_id)?;
@@ -1537,8 +1648,14 @@ pub fn record_delete_execution<'a>(
     let proof = delete_execution_proof(
         &original.record_name,
         &original.record_change_tag,
+        &CloudKitLibraryDestination {
+            database_scope: original.database_scope,
+            zone_name: original.zone_name.clone(),
+            owner_record_name: original.owner_record_name.clone(),
+        },
         &upload.uploaded_heic_asset_id,
         outcome,
+        recently_deleted_proof,
     )?;
     transition_with_proof(
         manifest,
@@ -1554,6 +1671,20 @@ pub fn record_prevalidated_delete_execution(
     prevalidated: PrevalidatedDelete,
     outcome: CloudKitDeleteOutcome,
 ) -> Result<&AssetRecord, WorkflowError> {
+    record_prevalidated_delete_execution_with_recently_deleted_proof(
+        manifest,
+        prevalidated,
+        outcome,
+        None,
+    )
+}
+
+pub fn record_prevalidated_delete_execution_with_recently_deleted_proof(
+    manifest: &mut Manifest,
+    prevalidated: PrevalidatedDelete,
+    outcome: CloudKitDeleteOutcome,
+    recently_deleted_proof: Option<CloudKitRecentlyDeletedProof>,
+) -> Result<&AssetRecord, WorkflowError> {
     ensure_remote_mutation_allowed(manifest, prevalidated.asset_id())?;
     let record = manifest.get(prevalidated.asset_id())?;
     if record.state != State::DeleteApproved {
@@ -1568,8 +1699,14 @@ pub fn record_prevalidated_delete_execution(
     let proof = delete_execution_proof(
         &prevalidated.request.record_name,
         &prevalidated.request.record_change_tag,
+        &CloudKitLibraryDestination {
+            database_scope: prevalidated.request.database_scope,
+            zone_name: prevalidated.request.zone_name.clone(),
+            owner_record_name: prevalidated.request.owner_record_name.clone(),
+        },
         &prevalidated.uploaded_heic_asset_id,
         outcome,
+        recently_deleted_proof,
     )?;
     transition_with_proof(
         manifest,
@@ -1584,6 +1721,20 @@ pub fn record_reconciled_delete_execution(
     manifest: &mut Manifest,
     reconciliation: DeleteReconciliation,
     outcome: CloudKitDeleteOutcome,
+) -> Result<&AssetRecord, WorkflowError> {
+    record_reconciled_delete_execution_with_recently_deleted_proof(
+        manifest,
+        reconciliation,
+        outcome,
+        None,
+    )
+}
+
+pub fn record_reconciled_delete_execution_with_recently_deleted_proof(
+    manifest: &mut Manifest,
+    reconciliation: DeleteReconciliation,
+    outcome: CloudKitDeleteOutcome,
+    recently_deleted_proof: Option<CloudKitRecentlyDeletedProof>,
 ) -> Result<&AssetRecord, WorkflowError> {
     ensure_remote_mutation_allowed(manifest, reconciliation.asset_id())?;
     let record = manifest.get(reconciliation.asset_id())?;
@@ -1605,8 +1756,14 @@ pub fn record_reconciled_delete_execution(
     let proof = delete_execution_proof(
         &reconciliation.request.record_name,
         &reconciliation.request.record_change_tag,
+        &CloudKitLibraryDestination {
+            database_scope: reconciliation.request.database_scope,
+            zone_name: reconciliation.request.zone_name.clone(),
+            owner_record_name: reconciliation.request.owner_record_name.clone(),
+        },
         &reconciliation.uploaded_heic_asset_id,
         outcome,
+        recently_deleted_proof,
     )?;
     transition_with_proof(
         manifest,
@@ -1630,9 +1787,36 @@ pub fn prevalidate_approved_original_delete(
         });
     }
 
-    let facts = revalidate_delete_plan_proofs(manifest, asset_id)?;
+    let (facts, stored) = revalidate_delete_plan_proofs_with_facts(manifest, asset_id)?;
+    require_delete_safe_original(manifest, asset_id)?;
     let original = stored_proof::<OriginalAssetProof>(manifest, asset_id, ORIGINAL_ASSET_PROOF)?;
     let upload = stored_proof::<UploadProof>(manifest, asset_id, UPLOAD_PROOF)?;
+    // Each link is the result of its own check on the facts that were just
+    // validated; the token exists only if the gate passes all of them.
+    let checks = crate::delete_authority::ChainChecks {
+        raw_on_nas: !facts.raw_sha256.is_empty(),
+        heic_decodes: validate_heic_verification_flags(&stored.heic).is_ok(),
+        readback_verified: remote_readback_is_verified(manifest, asset_id)?,
+        mirror_proof: validate_icloudpd_local_mirror_proof(
+            &stored.mirror,
+            &stored.upload,
+            &stored.uploaded_heic_path,
+            &stored.heic,
+        )
+        .is_ok(),
+        mirror_live: false,
+        destination_match: require_matching_library_destination(UPLOAD_PROOF, &original, &upload)
+            .is_ok(),
+        age_rule: stored.source_age_seconds >= stored.source_age.min_age_seconds
+            && stored.source_age.min_age_seconds > 0,
+        remote_heic_live: false,
+    };
+    if !crate::delete_authority::stored_links_pass(checks) {
+        return Err(WorkflowError::DeleteNotSafe {
+            asset_id: asset_id.to_string(),
+            reason: "delete refused: a stored pre-delete check did not pass",
+        });
+    }
     let record = manifest.get(asset_id)?;
 
     Ok(PrevalidatedDelete {
@@ -1648,7 +1832,9 @@ pub fn prevalidate_approved_original_delete(
         uploaded_heic_asset_id: upload.uploaded_heic_asset_id,
         proofs: delete_plan_proof_snapshot(record)?,
         raw_fingerprint: facts.raw_fingerprint,
+        raw_sha256: facts.raw_sha256,
         validated_at: SystemTime::now(),
+        checks,
     })
 }
 
@@ -1714,8 +1900,10 @@ pub fn build_delete_plan(manifest: &Manifest, asset_id: &str) -> Result<DeletePl
 fn delete_execution_proof(
     original_record_name: &str,
     original_record_change_tag: &str,
+    destination: &CloudKitLibraryDestination,
     uploaded_heic_asset_id: &str,
     outcome: CloudKitDeleteOutcome,
+    recently_deleted_proof: Option<CloudKitRecentlyDeletedProof>,
 ) -> Result<DeleteExecutionProof, WorkflowError> {
     require_matching_str(
         ORIGINAL_ASSET_PROOF,
@@ -1732,12 +1920,66 @@ fn delete_execution_proof(
             actual: outcome.record_change_tag,
         });
     }
+    if let Some(proof) = &recently_deleted_proof {
+        require_matching_str(
+            DELETE_EXECUTION_PROOF,
+            "recently_deleted_record_name",
+            &outcome.record_name,
+            &proof.record_name,
+        )?;
+        require_non_empty(
+            "recently_deleted_record_change_tag",
+            &proof.record_change_tag,
+        )?;
+        require_non_empty(
+            "recently_deleted_query_record_type",
+            &proof.query_record_type,
+        )?;
+        if proof.zone_name.trim().is_empty() {
+            return Err(WorkflowError::EmptyProofField {
+                field: "recently_deleted_zone_name",
+            });
+        }
+        if proof.database_scope != destination.database_scope {
+            return Err(WorkflowError::ProofMismatch {
+                proof_key: DELETE_EXECUTION_PROOF,
+                field: "recently_deleted_database_scope",
+                expected: destination.database_scope.as_str().to_string(),
+                actual: proof.database_scope.as_str().to_string(),
+            });
+        }
+        if proof.zone_name != destination.zone_name {
+            return Err(WorkflowError::ProofMismatch {
+                proof_key: DELETE_EXECUTION_PROOF,
+                field: "recently_deleted_zone_name",
+                expected: destination.zone_name.clone(),
+                actual: proof.zone_name.clone(),
+            });
+        }
+        if proof.owner_record_name != destination.owner_record_name {
+            return Err(WorkflowError::ProofMismatch {
+                proof_key: DELETE_EXECUTION_PROOF,
+                field: "recently_deleted_owner_record_name",
+                expected: destination.owner_record_name.clone().unwrap_or_default(),
+                actual: proof.owner_record_name.clone().unwrap_or_default(),
+            });
+        }
+        if proof.query_record_type != CLOUDKIT_RECENTLY_DELETED_QUERY_RECORD_TYPE {
+            return Err(WorkflowError::ProofMismatch {
+                proof_key: DELETE_EXECUTION_PROOF,
+                field: "recently_deleted_query_record_type",
+                expected: CLOUDKIT_RECENTLY_DELETED_QUERY_RECORD_TYPE.to_string(),
+                actual: proof.query_record_type.clone(),
+            });
+        }
+    }
 
     Ok(DeleteExecutionProof {
         old_record_change_tag: original_record_change_tag.to_string(),
         deleted_record_name: outcome.record_name,
         confirmed_deleted_change_tag: outcome.record_change_tag,
         uploaded_heic_asset_id: uploaded_heic_asset_id.to_string(),
+        recently_deleted_proof,
     })
 }
 
@@ -1877,16 +2119,188 @@ pub fn record_stage_failure_with_kind<'a>(
         .map_err(WorkflowError::Manifest)
 }
 
+/// Maximum number of times one held delete may be released for a retry
+/// after its original read back live and untouched.
+pub const MAX_HELD_DELETE_RELEASES: u64 = 3;
+
+/// Move a held delete (`needs_review` with a Recently Deleted review proof)
+/// to `deleted`. The caller must supply both the records/lookup outcome
+/// (isDeleted with a changed tag) and the Recently Deleted proof for the exact
+/// zone and owner; every stored delete-plan proof is revalidated first.
+pub fn record_held_delete_execution<'a>(
+    manifest: &'a mut Manifest,
+    asset_id: &str,
+    outcome: CloudKitDeleteOutcome,
+    recently_deleted_proof: CloudKitRecentlyDeletedProof,
+) -> Result<&'a AssetRecord, WorkflowError> {
+    ensure_remote_mutation_allowed(manifest, asset_id)?;
+    let record = manifest.get(asset_id)?;
+    if record.state != State::NeedsReview
+        || !record
+            .proofs
+            .contains_key(crate::manifest::HELD_DELETE_REVIEW_PROOF_NAME)
+    {
+        return Err(WorkflowError::Manifest(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: record.state,
+            to: State::Deleted,
+        }));
+    }
+    let facts = validate_stored_delete_plan_proofs(manifest, asset_id)?;
+    let destination = CloudKitLibraryDestination {
+        database_scope: facts.original.database_scope,
+        zone_name: facts.original.zone_name.clone(),
+        owner_record_name: facts.original.owner_record_name.clone(),
+    };
+    let proof = delete_execution_proof(
+        &facts.original.record_name,
+        &facts.original.record_change_tag,
+        &destination,
+        &facts.upload.uploaded_heic_asset_id,
+        outcome,
+        Some(recently_deleted_proof),
+    )?;
+    let proof = serde_json::to_value(proof)?;
+    manifest
+        .reconcile_held_delete(asset_id, DELETE_EXECUTION_PROOF, proof)
+        .map_err(WorkflowError::Manifest)
+}
+
+/// Release a held delete for one more attempt after its original read back
+/// live (not deleted) with the unchanged change tag and absent from Recently
+/// Deleted. Returns `None` when the release budget is spent, leaving the
+/// record held. Never records a delete.
+pub fn release_held_delete_for_retry<'a>(
+    manifest: &'a mut Manifest,
+    asset_id: &str,
+    observed_record_change_tag: &str,
+    released_at_unix_seconds: u64,
+) -> Result<Option<&'a AssetRecord>, WorkflowError> {
+    ensure_remote_mutation_allowed(manifest, asset_id)?;
+    let record = manifest.get(asset_id)?;
+    if record.state != State::NeedsReview
+        || !record
+            .proofs
+            .contains_key(crate::manifest::HELD_DELETE_REVIEW_PROOF_NAME)
+    {
+        return Err(WorkflowError::Manifest(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: record.state,
+            to: State::UploadVerified,
+        }));
+    }
+    let original = stored_proof::<OriginalAssetProof>(manifest, asset_id, ORIGINAL_ASSET_PROOF)?;
+    require_matching_str(
+        ORIGINAL_ASSET_PROOF,
+        "record_change_tag",
+        &original.record_change_tag,
+        observed_record_change_tag,
+    )?;
+    let previous = held_delete_release_count(manifest.get(asset_id)?);
+    if previous >= MAX_HELD_DELETE_RELEASES {
+        return Ok(None);
+    }
+    let proof = serde_json::json!({
+        "schema_version": 1,
+        "release_count": previous + 1,
+        "released_at_unix_seconds": released_at_unix_seconds,
+        "record_name": original.record_name,
+        "record_change_tag": original.record_change_tag,
+        "disposition": "live_unchanged_not_in_recently_deleted",
+    });
+    manifest
+        .release_held_delete_for_retry(asset_id, proof)
+        .map(Some)
+        .map_err(WorkflowError::Manifest)
+}
+
+pub fn held_delete_release_count(record: &AssetRecord) -> u64 {
+    record
+        .proofs
+        .get(crate::manifest::HELD_DELETE_RELEASE_PROOF_NAME)
+        .and_then(|proof| proof.get("release_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// True when every failure on the record is a delete-dispatch hold that a
+/// later hold release proved harmless (original live, unchanged, not in
+/// Recently Deleted). Any other failure, or one newer than the release,
+/// keeps the record out of auto-approval.
+pub fn failures_cleared_by_held_delete_release(record: &AssetRecord) -> bool {
+    let Some(released_at) = record
+        .proofs
+        .get(crate::manifest::HELD_DELETE_RELEASE_PROOF_NAME)
+        .and_then(|proof| proof.get("released_at_unix_seconds"))
+        .and_then(Value::as_u64)
+    else {
+        return false;
+    };
+    !record.failures.is_empty()
+        && record.failures.iter().all(|failure| {
+            failure.stage == "delete_recently_deleted"
+                && failure
+                    .recorded_at
+                    .trim_end_matches('Z')
+                    .parse::<f64>()
+                    .is_ok_and(|recorded_at| recorded_at <= released_at as f64)
+        })
+}
+
+/// Terminally hold a remotely-affected delete for operator review.  This is
+/// intentionally separate from retryable stage failures: once a delete may
+/// have been dispatched but the independent Recently Deleted proof is
+/// missing or contradictory, the monitor must not blindly resend it.
+pub fn hold_delete_for_review<'a>(
+    manifest: &'a mut Manifest,
+    asset_id: &str,
+    message: &str,
+    proof: Value,
+) -> Result<&'a AssetRecord, WorkflowError> {
+    let state = manifest.get(asset_id)?.state;
+    if state == State::NeedsReview {
+        return manifest.get(asset_id).map_err(WorkflowError::Manifest);
+    }
+    if state != State::DeleteApproved && state != State::Failed {
+        return Err(WorkflowError::Manifest(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: state,
+            to: State::NeedsReview,
+        }));
+    }
+    if state == State::DeleteApproved {
+        manifest
+            .record_failure(asset_id, "delete_recently_deleted", message)
+            .map_err(WorkflowError::Manifest)?;
+    }
+    manifest
+        .terminalize_failed_with_proof(asset_id, "delete_recently_deleted_review", proof)
+        .map_err(WorkflowError::Manifest)
+}
+
 fn revalidate_delete_plan_proofs(
     manifest: &Manifest,
     asset_id: &str,
 ) -> Result<LiveDeleteFacts, WorkflowError> {
+    revalidate_delete_plan_proofs_with_facts(manifest, asset_id).map(|(live, _)| live)
+}
+
+fn revalidate_delete_plan_proofs_with_facts(
+    manifest: &Manifest,
+    asset_id: &str,
+) -> Result<(LiveDeleteFacts, PreDeleteFacts), WorkflowError> {
     let facts = validate_stored_delete_plan_proofs(manifest, asset_id)?;
     let record = manifest.get(asset_id)?;
     let nas = stored_proof::<NasRawProof>(manifest, asset_id, NAS_PROOF)?;
     let raw_fingerprint = reprove_nas_proof(record, &nas, facts.source_age.min_age_seconds)?;
 
-    Ok(LiveDeleteFacts { raw_fingerprint })
+    Ok((
+        LiveDeleteFacts {
+            raw_fingerprint,
+            raw_sha256: nas.sha256,
+        },
+        facts,
+    ))
 }
 
 fn validate_stored_delete_plan_proofs(
@@ -2208,6 +2622,102 @@ fn reprove_nas_proof(
     require_matching_str(NAS_PROOF, "sha256", &proof.sha256, &live_proof.sha256)?;
 
     Ok(live.raw_fingerprint)
+}
+
+/// Hashes the NAS RAW again while checking both path and opened-file metadata
+/// around the read. The caller invokes this from the final CloudKit delete
+/// preflight, after all remote replacement checks have completed.
+fn hash_live_raw_stably(
+    path: &Path,
+    expected_fingerprint: &RawFileFingerprint,
+) -> Result<String, WorkflowError> {
+    let before = RawFileFingerprint::capture(path)?;
+    if &before != expected_fingerprint {
+        return Err(WorkflowError::ProofMismatch {
+            proof_key: NAS_PROOF,
+            field: "raw_fingerprint",
+            expected: format!("{:?}", expected_fingerprint),
+            actual: format!("{:?}", before),
+        });
+    }
+
+    let mut file = File::open(path).map_err(|source| {
+        WorkflowError::Proof(ProofError::OpenRaw {
+            path: path.to_path_buf(),
+            source,
+        })
+    })?;
+    let descriptor_metadata = file.metadata().map_err(|source| {
+        WorkflowError::Proof(ProofError::ReadMetadata {
+            path: path.to_path_buf(),
+            source,
+        })
+    })?;
+    if !descriptor_metadata.is_file()
+        || !descriptor_matches_fingerprint(path, &descriptor_metadata, expected_fingerprint)
+    {
+        return Err(WorkflowError::ProofMismatch {
+            proof_key: NAS_PROOF,
+            field: "raw_fingerprint",
+            expected: format!("{:?}", expected_fingerprint),
+            actual: "opened file metadata differs".to_string(),
+        });
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let bytes_read = file.read(&mut buffer).map_err(|source| {
+            WorkflowError::Proof(ProofError::ReadRaw {
+                path: path.to_path_buf(),
+                source,
+            })
+        })?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read]);
+    }
+
+    let after = RawFileFingerprint::capture(path)?;
+    if before != after {
+        return Err(WorkflowError::Proof(ProofError::RawChangedDuringProof {
+            path: path.to_path_buf(),
+        }));
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn descriptor_matches_fingerprint(
+    path: &Path,
+    metadata: &Metadata,
+    expected: &RawFileFingerprint,
+) -> bool {
+    let canonical_path = fs::canonicalize(path).ok();
+    if canonical_path.as_ref() != Some(&expected.canonical_path) || metadata.len() != expected.len {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        metadata.mtime() == expected.modified_unix_seconds
+            && metadata.mtime_nsec() == expected.modified_unix_nanos
+            && metadata.dev() == expected.dev
+            && metadata.ino() == expected.ino
+            && metadata.ctime() == expected.ctime
+            && metadata.ctime_nsec() == expected.ctime_nsec
+    }
+
+    #[cfg(not(unix))]
+    {
+        let Ok(modified) = metadata.modified() else {
+            return false;
+        };
+        let Ok(modified) = modified.duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        modified.as_secs() as i64 == expected.modified_unix_seconds
+            && modified.subsec_nanos() as i64 == expected.modified_unix_nanos
+    }
 }
 
 fn derive_nas_root_from_proof(proof: &NasRawProof) -> Result<PathBuf, WorkflowError> {
@@ -3145,11 +3655,17 @@ fn validate_stored_delete_execution_proof(
     let expected = delete_execution_proof(
         &original.record_name,
         &original.record_change_tag,
+        &CloudKitLibraryDestination {
+            database_scope: original.database_scope,
+            zone_name: original.zone_name.clone(),
+            owner_record_name: original.owner_record_name.clone(),
+        },
         &upload.uploaded_heic_asset_id,
         CloudKitDeleteOutcome {
             record_name: delete.deleted_record_name.clone(),
             record_change_tag: delete.confirmed_deleted_change_tag.clone(),
         },
+        delete.recently_deleted_proof.clone(),
     )?;
     if delete != expected {
         return Err(WorkflowError::ProofMismatch {
@@ -3339,6 +3855,151 @@ fn require_positive_u64(
 mod provenance_tests {
     use super::*;
     use crate::state_store::AssetStateStore;
+
+    #[test]
+    fn live_delete_validation_rejects_a_hash_mismatch_before_transport() {
+        let tempdir = tempfile::tempdir().expect("tempdir should be created");
+        let raw_path = tempdir.path().join("IMG_0001.dng");
+        std::fs::write(&raw_path, b"raw-bytes").expect("raw should be written");
+        let raw_fingerprint =
+            RawFileFingerprint::capture(&raw_path).expect("raw fingerprint should be captured");
+        let prevalidated = PrevalidatedDelete {
+            asset_id: "asset-1".to_string(),
+            raw_path,
+            request: CloudKitDeleteRequest {
+                record_name: "original-record-1".to_string(),
+                record_change_tag: "tag-1".to_string(),
+                database_scope: CloudKitDatabaseScope::Private,
+                zone_name: "PrimarySync".to_string(),
+                owner_record_name: None,
+            },
+            uploaded_heic_asset_id: "heic-asset-1".to_string(),
+            proofs: BTreeMap::new(),
+            raw_fingerprint,
+            raw_sha256: "0".repeat(64),
+            validated_at: SystemTime::now(),
+            checks: crate::delete_authority::ChainChecks::default(),
+        };
+
+        let error = prevalidated
+            .validate_live_raw(Duration::from_secs(30))
+            .expect_err("a changed NAS hash must block the final delete preflight");
+
+        assert!(matches!(
+            error,
+            WorkflowError::PrevalidatedDeleteStale { field, .. } if field == "raw_sha256"
+        ));
+    }
+
+    fn token_with_mirror(dir: &Path, mirror_bytes: &[u8], checks_pass: bool) -> PrevalidatedDelete {
+        use sha2::{Digest, Sha256};
+        let raw_path = dir.join("IMG_0002.dng");
+        std::fs::write(&raw_path, b"raw-bytes").expect("raw should be written");
+        let raw_fingerprint = RawFileFingerprint::capture(&raw_path).expect("fingerprint");
+        let uploaded = b"uploaded-heic-bytes";
+        let sha = format!("{:x}", Sha256::digest(uploaded));
+        let mirror_path = dir.join("heic-asset-2.HEIC");
+        std::fs::write(&mirror_path, mirror_bytes).expect("mirror should be written");
+        let mut proofs = BTreeMap::new();
+        proofs.insert(
+            ICLOUDPD_LOCAL_MIRROR_PROOF.to_string(),
+            serde_json::to_value(IcloudpdLocalMirrorProof {
+                uploaded_heic_asset_id: "heic-asset-2".to_string(),
+                uploaded_heic_sha256: sha.clone(),
+                uploaded_heic_path: dir.join("work.HEIC"),
+                icloudpd_download_path: mirror_path,
+                size_bytes: uploaded.len() as u64,
+            })
+            .unwrap(),
+        );
+        proofs.insert(
+            UPLOAD_PROOF.to_string(),
+            serde_json::json!({"uploaded_heic_sha256": sha}),
+        );
+        let all = crate::delete_authority::ChainChecks {
+            raw_on_nas: true,
+            heic_decodes: true,
+            readback_verified: true,
+            mirror_proof: true,
+            mirror_live: false,
+            destination_match: true,
+            age_rule: true,
+            remote_heic_live: false,
+        };
+        PrevalidatedDelete {
+            asset_id: "asset-2".to_string(),
+            raw_path,
+            request: CloudKitDeleteRequest {
+                record_name: "original-record-2".to_string(),
+                record_change_tag: "tag-1".to_string(),
+                database_scope: CloudKitDatabaseScope::Private,
+                zone_name: "PrimarySync".to_string(),
+                owner_record_name: None,
+            },
+            uploaded_heic_asset_id: "heic-asset-2".to_string(),
+            proofs,
+            raw_fingerprint,
+            raw_sha256: "0".repeat(64),
+            validated_at: SystemTime::now(),
+            checks: if checks_pass {
+                all
+            } else {
+                crate::delete_authority::ChainChecks {
+                    age_rule: false,
+                    ..all
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn mirror_recheck_accepts_only_the_exact_heic_on_the_nas() {
+        use crate::delete_authority::MirrorOnNas;
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let good = token_with_mirror(tempdir.path(), b"uploaded-heic-bytes", true);
+        assert!(MirrorOnNas::recheck(&good).is_ok());
+
+        let changed_dir = tempfile::tempdir().expect("tempdir");
+        let changed = token_with_mirror(changed_dir.path(), b"uploaded-heic-bytez", true);
+        assert!(MirrorOnNas::recheck(&changed).is_err());
+
+        let missing_dir = tempfile::tempdir().expect("tempdir");
+        let missing = token_with_mirror(missing_dir.path(), b"uploaded-heic-bytes", true);
+        std::fs::remove_file(missing.mirror_proof().unwrap().icloudpd_download_path).unwrap();
+        assert!(MirrorOnNas::recheck(&missing).is_err());
+    }
+
+    #[test]
+    fn authorize_refuses_a_token_with_any_failed_stored_link() {
+        use crate::delete_authority::{DeleteAuthorized, LiveWitnesses};
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let failed = token_with_mirror(tempdir.path(), b"uploaded-heic-bytes", false);
+        let witnesses = LiveWitnesses::for_test(&failed);
+        assert!(DeleteAuthorized::authorize(failed, witnesses.mirror, witnesses.remote).is_err());
+        let ok_dir = tempfile::tempdir().expect("tempdir");
+        let ok = token_with_mirror(ok_dir.path(), b"uploaded-heic-bytes", true);
+        let witnesses = LiveWitnesses::for_test(&ok);
+        let authorized = DeleteAuthorized::authorize(ok, witnesses.mirror, witnesses.remote)
+            .expect("a full chain is authorized");
+        assert_eq!(
+            crate::delete_authority::gate(authorized.checks()),
+            crate::delete_authority::Gate::Authorized
+        );
+    }
+
+    #[test]
+    fn witnesses_for_another_asset_are_refused() {
+        use crate::delete_authority::{DeleteAuthorized, LiveWitnesses};
+        let a_dir = tempfile::tempdir().expect("tempdir");
+        let b_dir = tempfile::tempdir().expect("tempdir");
+        let a = token_with_mirror(a_dir.path(), b"uploaded-heic-bytes", true);
+        let mut b = token_with_mirror(b_dir.path(), b"uploaded-heic-bytes", true);
+        b.asset_id = "asset-other".to_string();
+        let witnesses_for_b = LiveWitnesses::for_test(&b);
+        assert!(
+            DeleteAuthorized::authorize(a, witnesses_for_b.mirror, witnesses_for_b.remote).is_err()
+        );
+    }
 
     #[test]
     fn reverify_owned_proofs_exactly_identifies_current_record() {
@@ -3756,6 +4417,11 @@ pub enum WorkflowError {
     },
     #[error("delete approval operator is required")]
     EmptyOperator,
+    #[error("asset {asset_id} cannot be deleted: {reason}")]
+    DeleteNotSafe {
+        asset_id: String,
+        reason: &'static str,
+    },
     #[error("workflow proof field {field} is required")]
     EmptyProofField { field: &'static str },
     #[error("proof {proof_key} field {field} is invalid: {reason}")]
@@ -3780,10 +4446,6 @@ pub enum WorkflowError {
     RemoteOperationHeld { asset_id: String },
     #[error("upload for {asset_id} is already recorded; refusing a duplicate upload")]
     UploadAlreadyRecorded { asset_id: String },
-    #[error(
-        "asset {asset_id} has a Photos import handoff pending; automatic upload stays blocked until that handoff is rolled back"
-    )]
-    PhotosImportHandoffPending { asset_id: String },
     #[error("operation hold for {asset_id} could not be changed: {reason}")]
     OperationHold {
         asset_id: String,
@@ -3834,6 +4496,7 @@ mod per_photo_lifecycle_tests {
         CloudKitUploadedHeicReadTransport,
     };
     use sha2::Digest;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     fn raw_sha() -> String {
@@ -3908,6 +4571,7 @@ mod per_photo_lifecycle_tests {
             filename: "IMG_0001.dng".to_string(),
             size_bytes: 42,
             matched_raw_sha256: raw_sha(),
+            raw_resource_count: None,
         }
     }
 
@@ -4151,6 +4815,19 @@ mod per_photo_lifecycle_tests {
                 size_bytes,
             })
         }
+
+        fn download_resource_into(
+            &mut self,
+            session: &CloudKitDeleteSession,
+            download_url: &url::Url,
+            expected_size_bytes: u64,
+            sink: &mut std::fs::File,
+        ) -> Result<CloudKitResourceDownload, UploadError> {
+            use std::io::Write;
+            let download = self.download_resource(session, download_url, expected_size_bytes)?;
+            sink.write_all(&self.bytes).unwrap();
+            Ok(download)
+        }
     }
 
     fn delete_session_json(scope: &str, zone: &str, owner: Option<&str>) -> String {
@@ -4378,5 +5055,470 @@ mod per_photo_lifecycle_tests {
         crate::operation_hold::release_operation_hold(&mut retry, "held", &hold).unwrap();
         assert_eq!(retry.get("held").unwrap().state, State::ConversionVerified);
         assert!(ensure_upload_dispatch_allowed(&retry, "held").is_ok());
+    }
+
+    fn uploaded_manifest(asset_ids: &[&str]) -> Manifest {
+        let mut manifest = Manifest::new();
+        for asset_id in asset_ids {
+            let mut single = current_conversion_verified(asset_id);
+            record_upload_proof(&mut single, asset_id, upload_proof()).unwrap();
+            manifest.upsert_trusted(single.get(asset_id).unwrap().clone());
+        }
+        manifest
+    }
+
+    fn readback_config(directory: &Path) -> crate::monitor::MonitorConfig {
+        let mut config = crate::monitor::MonitorConfig::new(
+            directory.join("download"),
+            directory.join("manifest.json"),
+            directory.join("heic"),
+        );
+        config.full_lifecycle = true;
+        config.rolling_lifecycle = true;
+        config.auto_delete = false;
+        config.delete_session_path = Some(directory.join("delete-session.json"));
+        config
+    }
+
+    fn good_readback_transport() -> ReadbackTransport {
+        ReadbackTransport {
+            responses: vec![
+                asset_lookup("CPLAsset-heic", "CPLMaster-heic"),
+                master_lookup("CPLMaster-heic", 24),
+            ],
+            bytes: heic_bytes().to_vec(),
+            lookups: 0,
+            downloads: 0,
+        }
+    }
+
+    fn private_session() -> CloudKitDeleteSession {
+        CloudKitDeleteSession::from_json(&delete_session_json("private", "PrimarySync", None))
+            .unwrap()
+    }
+
+    fn open_store(path: &Path, manifest: &Manifest) -> AssetStateStore {
+        let store =
+            AssetStateStore::open_writer(path, "pipeline-test", Duration::from_secs(30)).unwrap();
+        store.persist_manifest_records_trusted(manifest).unwrap();
+        store
+    }
+
+    #[test]
+    fn pipeline_readback_is_due_only_after_upload_and_only_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = readback_config(directory.path());
+        let not_uploaded = current_conversion_verified("pending");
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            not_uploaded.get("pending").unwrap(),
+            &config
+        ));
+        let uploaded = uploaded_manifest(&["up"]);
+        assert!(crate::monitor::rolling_remote_readback_due(
+            uploaded.get("up").unwrap(),
+            &config
+        ));
+        config.rolling_remote_readback = false;
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            uploaded.get("up").unwrap(),
+            &config
+        ));
+        config.rolling_remote_readback = true;
+        config.delete_session_path = None;
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            uploaded.get("up").unwrap(),
+            &config
+        ));
+
+        let config = readback_config(directory.path());
+        let mut done = uploaded.clone();
+        verify_remote_readback(
+            &mut done,
+            "up",
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(!crate::monitor::rolling_remote_readback_due(
+            done.get("up").unwrap(),
+            &config
+        ));
+    }
+
+    #[test]
+    fn pipeline_readback_commits_proof_for_that_asset_and_persists_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let manifest = uploaded_manifest(&["good", "sibling"]);
+        let sibling_before = manifest.get("sibling").unwrap().clone();
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "good",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(outcome.completed && !outcome.failed);
+        assert_eq!(transport.downloads, 1);
+        assert_eq!(summary.lock().unwrap().remote_readbacks_verified, 1);
+        {
+            let shared = shared.lock().unwrap();
+            assert!(remote_readback_is_verified(&shared, "good").unwrap());
+            assert_eq!(shared.get("good").unwrap().state, State::UploadVerified);
+            assert!(!shared.get("good").unwrap().proofs.contains_key("delete"));
+            assert_eq!(shared.get("sibling").unwrap(), &sibling_before);
+        }
+        drop(store);
+        let loaded = AssetStateStore::open_read_only(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(remote_readback_is_verified(&loaded, "good").unwrap());
+        assert!(!remote_readback_is_verified(&loaded, "sibling").unwrap());
+    }
+
+    fn pull_fixture(
+        directory: &Path,
+        asset_id: &str,
+    ) -> (crate::monitor::MonitorConfig, Manifest, PathBuf) {
+        let mut config = readback_config(directory);
+        config.mirror_wait_for_icloudpd_download = true;
+        config.per_photo_heic_pull = true;
+        let library = config.download_root.join("PrimarySync");
+        std::fs::create_dir_all(&library).unwrap();
+        let mut manifest = uploaded_manifest(&[asset_id]);
+        let mut record = manifest.get(asset_id).unwrap().clone();
+        record.raw_path = library.join(format!("{asset_id}.DNG"));
+        manifest.upsert_trusted(record);
+        (config, manifest, library)
+    }
+
+    fn library_names(library: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(library)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn targeted_pull_writes_the_read_back_heic_where_icloudpd_would() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, manifest, library) = pull_fixture(directory.path(), "good");
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "good",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(outcome.completed);
+        assert_eq!(
+            transport.downloads, 1,
+            "one download serves readback and pull"
+        );
+        assert!(remote_readback_is_verified(&shared.lock().unwrap(), "good").unwrap());
+        assert_eq!(library_names(&library), vec!["good.HEIC".to_string()]);
+        assert_eq!(
+            std::fs::read(library.join("good.HEIC")).unwrap(),
+            heic_bytes()
+        );
+    }
+
+    #[test]
+    fn targeted_pull_with_mismatched_bytes_writes_nothing_and_records_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, manifest, library) = pull_fixture(directory.path(), "bad");
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        transport.bytes = b"tampered-heic-bytes-24b!".to_vec();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "bad",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(outcome.failed);
+        assert!(!remote_readback_is_verified(&shared.lock().unwrap(), "bad").unwrap());
+        assert!(
+            library_names(&library).is_empty(),
+            "no file and no temp left"
+        );
+    }
+
+    #[test]
+    fn targeted_pull_never_touches_an_existing_icloudpd_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, manifest, library) = pull_fixture(directory.path(), "seen");
+        std::fs::write(library.join("seen.HEIC"), b"icloudpd-already-wrote-it").unwrap();
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "seen",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(outcome.completed);
+        assert_eq!(library_names(&library), vec!["seen.HEIC".to_string()]);
+        assert_eq!(
+            std::fs::read(library.join("seen.HEIC")).unwrap(),
+            b"icloudpd-already-wrote-it"
+        );
+    }
+
+    #[test]
+    fn targeted_pull_is_off_unless_configured() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut config, manifest, library) = pull_fixture(directory.path(), "off");
+        config.per_photo_heic_pull = false;
+        let store = open_store(&directory.path().join("manifest.json"), &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "off",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(library_names(&library).is_empty());
+    }
+
+    #[test]
+    fn pipeline_readback_hash_mismatch_fails_only_that_asset_and_records_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let manifest = uploaded_manifest(&["bad", "good"]);
+        let bad_before = manifest.get("bad").unwrap().clone();
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut wrong = good_readback_transport();
+        wrong.bytes = b"0123456789abcdefghijklmn".to_vec();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "bad",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut wrong,
+        )
+        .unwrap();
+        assert!(outcome.failed && !outcome.completed);
+        assert_eq!(shared.lock().unwrap().get("bad").unwrap(), &bad_before);
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "good",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut good_readback_transport(),
+        )
+        .unwrap();
+        assert!(outcome.completed);
+        let shared = shared.lock().unwrap();
+        assert!(!remote_readback_is_verified(&shared, "bad").unwrap());
+        assert!(remote_readback_is_verified(&shared, "good").unwrap());
+        assert!(crate::monitor::rolling_remote_readback_due(
+            shared.get("bad").unwrap(),
+            &config
+        ));
+    }
+
+    struct MutatingReadbackTransport {
+        inner: ReadbackTransport,
+        shared: Arc<Mutex<Manifest>>,
+        asset_id: String,
+    }
+
+    impl CloudKitUploadedHeicReadTransport for MutatingReadbackTransport {
+        fn post_records_lookup(
+            &mut self,
+            session: &CloudKitDeleteSession,
+            payload: Value,
+        ) -> Result<Value, UploadError> {
+            let mut shared = self.shared.lock().unwrap();
+            let mut record = shared.get(&self.asset_id).unwrap().clone();
+            record
+                .proofs
+                .insert("concurrent_marker".to_string(), serde_json::json!(true));
+            shared.upsert_trusted(record);
+            drop(shared);
+            self.inner.post_records_lookup(session, payload)
+        }
+
+        fn download_resource(
+            &mut self,
+            session: &CloudKitDeleteSession,
+            download_url: &url::Url,
+            expected_size_bytes: u64,
+        ) -> Result<CloudKitResourceDownload, UploadError> {
+            self.inner
+                .download_resource(session, download_url, expected_size_bytes)
+        }
+    }
+
+    #[test]
+    fn pipeline_readback_does_not_overwrite_a_record_changed_during_the_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let manifest = uploaded_manifest(&["raced"]);
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = MutatingReadbackTransport {
+            inner: good_readback_transport(),
+            shared: Arc::clone(&shared),
+            asset_id: "raced".to_string(),
+        };
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "raced",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(!outcome.completed);
+        let shared = shared.lock().unwrap();
+        let record = shared.get("raced").unwrap();
+        assert!(record.proofs.contains_key("concurrent_marker"));
+        assert!(!record.proofs.contains_key(REMOTE_READBACK_PROOF));
+        assert_eq!(summary.lock().unwrap().remote_readbacks_verified, 0);
+    }
+
+    #[test]
+    fn pipeline_readback_parallel_workers_commit_independently_without_lost_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let ids: Vec<String> = (0..16).map(|index| format!("asset-{index:02}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let manifest = uploaded_manifest(&id_refs);
+        let path = directory.path().join("manifest.json");
+        let store = Arc::new(open_store(&path, &manifest));
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let handles: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, asset_id)| {
+                let (config, store, shared, summary, asset_id) = (
+                    config.clone(),
+                    Arc::clone(&store),
+                    Arc::clone(&shared),
+                    Arc::clone(&summary),
+                    asset_id.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut transport = good_readback_transport();
+                    if index % 4 == 3 {
+                        transport.bytes = b"0123456789abcdefghijklmn".to_vec();
+                    }
+                    crate::monitor::run_rolling_asset_remote_readback_with(
+                        &config,
+                        &store,
+                        &asset_id,
+                        &shared,
+                        &summary,
+                        &private_session(),
+                        &mut transport,
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.completed).count(),
+            12
+        );
+        assert_eq!(outcomes.iter().filter(|outcome| outcome.failed).count(), 4);
+        assert_eq!(summary.lock().unwrap().remote_readbacks_verified, 12);
+        drop(store);
+        let loaded = AssetStateStore::open_read_only(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        for (index, asset_id) in ids.iter().enumerate() {
+            assert_eq!(
+                remote_readback_is_verified(&loaded, asset_id).unwrap(),
+                index % 4 != 3,
+                "{asset_id}"
+            );
+            assert_eq!(loaded.get(asset_id).unwrap().state, State::UploadVerified);
+        }
+    }
+
+    #[test]
+    fn pipeline_readback_skips_a_held_asset() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = readback_config(directory.path());
+        let mut manifest = uploaded_manifest(&["held"]);
+        let hold = OperationHold::uncertain(
+            HeldRemoteOperation::Move,
+            CloudKitLibraryDestination::primary_sync(),
+            1_800_000_000,
+        )
+        .unwrap();
+        assert!(apply_operation_hold(&mut manifest, "held", hold).unwrap());
+        let before = manifest.get("held").unwrap().clone();
+        let path = directory.path().join("manifest.json");
+        let store = open_store(&path, &manifest);
+        let shared = Arc::new(Mutex::new(manifest));
+        let summary = Arc::new(Mutex::new(crate::monitor::MonitorScanSummary::default()));
+        let mut transport = good_readback_transport();
+        let outcome = crate::monitor::run_rolling_asset_remote_readback_with(
+            &config,
+            &store,
+            "held",
+            &shared,
+            &summary,
+            &private_session(),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(!outcome.attempted && !outcome.completed);
+        assert_eq!(transport.lookups, 0);
+        assert_eq!(shared.lock().unwrap().get("held").unwrap(), &before);
     }
 }

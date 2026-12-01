@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Replace placeholders with XML-escaped local configuration values before installing. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.icloudpd-optimizer.mount-nas</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__RECOVERY_SCRIPT_DIR__/mount_nas.py</string>
+        <string>--mount</string>
+        <string>__NAS_MOUNT__</string>
+        <string>--url</string>
+        <string>__NAS_SMB_URL__</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>__RECOVERY_LOG_DIR__/mount-nas.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__RECOVERY_LOG_DIR__/mount-nas.stderr.log</string>
+</dict>
+</plist>

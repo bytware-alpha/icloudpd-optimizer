@@ -4,6 +4,7 @@ pub mod cli;
 pub mod conversion;
 pub mod conversion_backend;
 pub mod conversion_execution;
+pub mod delete_authority;
 #[cfg(target_os = "macos")]
 pub mod keychain_authorization;
 pub mod legacy_upload_migration;
@@ -12,14 +13,16 @@ pub mod manifest;
 pub mod manifest_lock;
 pub mod metrics;
 pub mod monitor;
+pub mod nas_index;
 pub mod operation_hold;
-pub mod photos_import_handoff;
 pub mod proof;
 pub mod reconciliation;
 pub mod service;
+pub mod shared_placement;
 #[cfg(target_os = "macos")]
 pub mod smb_noreplace;
 pub mod state_store;
+pub mod stats;
 mod strict_json;
 pub mod upload;
 pub mod workflow;

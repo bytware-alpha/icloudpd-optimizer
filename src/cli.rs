@@ -76,30 +76,37 @@ use crate::state_store::{
     AssetRecordExactCasUpdate, AssetStateStore, AssetStateStoreError, JsonCheckpointStatus,
 };
 use crate::upload::{
-    CloudKitDatabaseScope, CloudKitDeleteClient, CloudKitDeleteRequest, CloudKitLibraryDestination,
-    CloudKitLocalReplacementCandidate, CloudKitOriginalAssetBatchResolveOutcome,
-    CloudKitOriginalAssetBatchResolveRequest, CloudKitOriginalAssetInventoryFingerprint,
-    CloudKitOriginalAssetReadTransport, CloudKitOriginalAssetResolution,
-    CloudKitOriginalAssetResolveDisposition, CloudKitOriginalAssetResolveRequest,
-    CloudKitOriginalAssetResolveTarget, CloudKitUploadedHeicInitialState,
+    CloudKitDatabaseScope, CloudKitDeleteBatchRequest, CloudKitDeleteBatchSendError,
+    CloudKitDeleteClient, CloudKitDeleteRequest, CloudKitDeleteSession, CloudKitDeleteTransport,
+    CloudKitLibraryDestination, CloudKitLocalReplacementCandidate,
+    CloudKitOriginalAssetBatchResolveOutcome, CloudKitOriginalAssetBatchResolveRequest,
+    CloudKitOriginalAssetInventoryFingerprint, CloudKitOriginalAssetReadTransport,
+    CloudKitOriginalAssetResolution, CloudKitOriginalAssetResolveDisposition,
+    CloudKitOriginalAssetResolveRequest, CloudKitOriginalAssetResolveTarget,
+    CloudKitRecentlyDeletedProof, CloudKitUploadedHeicInitialState,
     CloudKitUploadedHeicInitialStateLookupMode, CloudKitUploadedHeicReadClient,
-    IcloudUploadRequest, ReqwestCloudKitDeleteTransport, ReqwestCloudKitReadTransport, UploadError,
+    ReqwestCloudKitDeleteTransport, ReqwestCloudKitReadTransport, UploadError,
     VerifiedUploadSource, build_upload_proof, load_cloudkit_delete_session, load_upload_session,
-    run_icloud_upload, validate_library_destination,
+    validate_library_destination,
 };
 use crate::workflow::{
     ConversionPerformanceInput, ConversionResultInput, ConversionSourceBinding,
     HeicVerificationInput, IcloudpdLocalMirrorProof, IcloudpdLocalMirrorProofDisposition,
     OriginalAssetProof, SourceAgeProof, UploadProof, WorkflowError, approve_delete,
-    approved_original_delete_request, build_delete_plan, icloudpd_local_mirror_proof_disposition,
-    icloudpd_local_mirror_ready_proofs, mark_delete_eligible, prove_and_record_nas,
-    record_conversion_performance, record_conversion_result, record_delete_execution,
-    record_heic_verification, record_icloudpd_local_mirror_proof,
-    record_original_asset_batch_proofs, record_original_asset_proof, record_source_age_proof,
+    build_delete_plan, hold_delete_for_review, icloudpd_local_mirror_proof_disposition,
+    icloudpd_local_mirror_ready_proofs, mark_delete_eligible, prepare_delete_reconciliation,
+    prevalidate_approved_original_delete, prove_and_record_nas, record_conversion_performance,
+    record_conversion_result, record_heic_verification, record_icloudpd_local_mirror_proof,
+    record_original_asset_batch_proofs, record_original_asset_proof,
+    record_prevalidated_delete_execution_with_recently_deleted_proof,
+    record_reconciled_delete_execution_with_recently_deleted_proof, record_source_age_proof,
     record_stage_failure, record_upload_proof, record_uploaded_heic_delete,
     reverify_upload_verified_record, uploaded_heic_delete_request,
 };
 const DAY_SECONDS: u64 = 24 * 60 * 60;
+const CLI_RECENTLY_DELETED_START_RANK: u64 = 0;
+const CLI_RECENTLY_DELETED_PAGE_SIZE: u64 = 200;
+const CLI_RECENTLY_DELETED_MAX_PAGES: u64 = 2000;
 const ORIGINAL_ASSETS_TARGET_SET_FINGERPRINT_VERSION: &[u8] = b"original-assets-target-set-v2";
 const FAILED_ASSETS_QUARANTINE_TARGET_SET_FINGERPRINT_VERSION: &[u8] =
     b"failed-assets-quarantine-target-set-v2";
@@ -117,6 +124,15 @@ pub(crate) struct UploadProofChildInput {
     pub expected_record_updated_at: String,
     pub expected_record_sha256: String,
     pub session_path: PathBuf,
+    /// The parent's own-account session; the child registers it so an owned
+    /// private SharedSync destination validates exactly as in the parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_account_session_path: Option<PathBuf>,
+    /// Journal directory and capture tolerance for upload-then-move placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_placement_journal_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_tolerance_seconds: Option<u64>,
 }
 
 #[cfg(test)]
@@ -204,6 +220,24 @@ enum Command {
     SmbCredentialProof(SmbCredentialArgs),
     #[command(name = "__stage-raw-copy", hide = true)]
     StageRawCopy(StageRawCopyArgs),
+    #[command(about = "Print read-only savings, throughput and health statistics as JSON")]
+    Stats(StatsArgs),
+}
+
+#[derive(Debug, Args)]
+struct StatsArgs {
+    /// Manifest path whose state store holds the per-asset proofs.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Monitor JSON log files to aggregate (stderr logs). May repeat.
+    #[arg(long = "log")]
+    logs: Vec<PathBuf>,
+    /// Window for log statistics, such as 24h, 90m or 7d.
+    #[arg(long, default_value = "24h")]
+    since: String,
+    /// Alert as stalled when nothing succeeded for this long while still logging.
+    #[arg(long, default_value = "2h")]
+    stall_after: String,
 }
 
 #[derive(Debug, Args)]
@@ -301,6 +335,16 @@ enum MonitorCommand {
     Stats(MonitorStatsArgs),
     #[command(about = "Print the monitor queue and rolling worker plan")]
     Queue(MonitorQueueArgs),
+    #[command(
+        name = "delete-state-readback",
+        about = "Read-only: look up originals and Recently Deleted for listed assets"
+    )]
+    DeleteStateReadback(MonitorDeleteStateReadbackArgs),
+    #[command(
+        name = "held-delete-dry-run",
+        about = "Read-only: what the held-delete reconcile would do, on a manifest copy"
+    )]
+    HeldDeleteDryRun(MonitorHeldDeleteDryRunArgs),
     #[command(about = "Show a simple refreshing monitor TUI")]
     Tui(MonitorTuiArgs),
     #[command(
@@ -503,6 +547,43 @@ struct MonitorQueueArgs {
     json: bool,
     #[arg(long, default_value_t = 5)]
     chunks: usize,
+}
+
+#[derive(Debug, Args)]
+struct MonitorDeleteStateReadbackArgs {
+    /// Consolidated account delete session (never printed).
+    #[arg(long, value_name = "PATH")]
+    session: PathBuf,
+    /// PrimarySync session that registers this account as SharedSync owner.
+    #[arg(long, value_name = "PATH")]
+    own_account_session: Option<PathBuf>,
+    /// JSON array of {asset_id, record_name, record_change_tag,
+    /// database_scope, zone_name, owner_record_name}.
+    #[arg(long, value_name = "PATH")]
+    requests: PathBuf,
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    recently_deleted: bool,
+}
+
+#[derive(Debug, Args)]
+struct MonitorHeldDeleteDryRunArgs {
+    /// A copy of the lane's exported manifest JSON (never the live file).
+    #[arg(long, value_name = "PATH")]
+    manifest_copy: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    session: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    own_account_session: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteStateReadbackItem {
+    asset_id: String,
+    record_name: String,
+    record_change_tag: String,
+    database_scope: CloudKitDatabaseScope,
+    zone_name: String,
+    owner_record_name: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -972,16 +1053,6 @@ enum WorkflowCommand {
         about = "Classify a local provider session file without contacting Apple"
     )]
     ProviderSessionDiagnose(WorkflowProviderSessionDiagnoseArgs),
-    #[command(
-        name = "photos-import-handoff",
-        about = "Copy one verified HEIC for a manual Photos Shared Library import"
-    )]
-    PhotosImportHandoff(WorkflowPhotosImportHandoffArgs),
-    #[command(
-        name = "photos-import-handoff-rollback",
-        about = "Remove a local Photos import handoff without deleting originals"
-    )]
-    PhotosImportHandoffRollback(WorkflowAssetArgs),
     #[command(name = "upload-heic-proof", hide = true)]
     UploadHeicProof(WorkflowUploadHeicArgs),
     UploadVerified(WorkflowUploadVerifiedArgs),
@@ -1146,6 +1217,12 @@ struct WorkflowUploadHeicArgs {
         help = "External Photos upload session JSON; not produced by icloudpd"
     )]
     session: PathBuf,
+    #[arg(long, value_name = "PATH", hide = true)]
+    own_account_session: Option<PathBuf>,
+    #[arg(long, value_name = "PATH", hide = true)]
+    shared_placement_journal: Option<PathBuf>,
+    #[arg(long, value_name = "SECONDS", hide = true)]
+    capture_tolerance_seconds: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -1370,8 +1447,6 @@ pub enum CliError {
     Conversion(#[from] ConversionExecutionError),
     #[error("upload failed: {0}")]
     Upload(#[from] UploadError),
-    #[error("photos import handoff failed: {0}")]
-    PhotosImportHandoff(#[from] crate::photos_import_handoff::PhotosImportHandoffError),
     #[error("local mirror failed: {0}")]
     LocalMirror(#[from] LocalMirrorError),
     #[error("monitor failed: {0}")]
@@ -1595,15 +1670,27 @@ fn run_upload_proof_child_protocol<R: Read, W: Write>(
     {
         return Err(CliError::InvalidPrivateChildProtocol);
     }
+    if let Some(own) = &input.own_account_session_path {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    register_shared_placement_from_args(
+        input.shared_placement_journal_dir.clone(),
+        input.capture_tolerance_seconds,
+    )?;
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &input.asset_id)?;
-    let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?;
+    let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?.with_capture_time(
+        crate::workflow::source_capture_unix_seconds(&manifest, &input.asset_id),
+    );
     load_upload_session(&input.session_path)?;
     let destination = upload_destination_for_asset(&manifest, &input.asset_id)?;
-    let response = run_icloud_upload(&IcloudUploadRequest {
-        session_path: input.session_path,
-        heic_source,
-        destination,
-    })?;
+    let response = crate::shared_placement::upload_verified_heic_for_destination(
+        &manifest,
+        &input.asset_id,
+        &heic,
+        &heic_source,
+        &input.session_path,
+        &destination,
+    )?;
     serde_json::to_writer(
         &mut *writer,
         &UploadProofChildResponse {
@@ -1613,6 +1700,21 @@ fn run_upload_proof_child_protocol<R: Read, W: Write>(
         },
     )?;
     writeln!(writer)?;
+    Ok(())
+}
+
+fn register_shared_placement_from_args(
+    journal_dir: Option<PathBuf>,
+    capture_tolerance_seconds: Option<u64>,
+) -> Result<(), CliError> {
+    if let Some(journal_dir) = journal_dir {
+        crate::shared_placement::register_shared_placement_lane(
+            crate::shared_placement::SharedPlacementLane {
+                journal_dir,
+                capture_tolerance_seconds: capture_tolerance_seconds.unwrap_or(2),
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -1631,7 +1733,45 @@ fn run_with_writer<W: Write>(cli: Cli, writer: &mut W) -> Result<(), CliError> {
         Command::SetSmbCredential(args) => run_smb_credential(args, true, writer),
         Command::SmbCredentialProof(args) => run_smb_credential(args, false, writer),
         Command::StageRawCopy(args) => run_stage_raw_copy(args),
+        Command::Stats(args) => run_stats(args, writer),
     }
+}
+
+fn run_stats<W: Write>(args: StatsArgs, writer: &mut W) -> Result<(), CliError> {
+    let window = crate::stats::parse_since(&args.since).ok_or_else(|| {
+        CliError::Output(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --since value {:?}", args.since),
+        ))
+    })?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let manifest = AssetStateStore::open_read_only(&args.manifest)?.load()?;
+    let manifest_stats = crate::stats::manifest_stats(&manifest);
+    let mut text = String::new();
+    for path in &args.logs {
+        text.push_str(&fs::read_to_string(path)?);
+        text.push('\n');
+    }
+    let log_stats = crate::stats::log_stats(text.lines(), now.saturating_sub(window));
+    let purge = crate::stats::purge_totals(text.lines(), None);
+    let stall_after = crate::stats::parse_since(&args.stall_after).unwrap_or(7_200);
+    let alerts = crate::stats::health_alerts(&log_stats, now, stall_after);
+    serde_json::to_writer_pretty(
+        &mut *writer,
+        &serde_json::json!({
+            "generated_at_unix_seconds": now,
+            "window": args.since,
+            "manifest": manifest_stats,
+            "logs": log_stats,
+            "recently_deleted_purge": purge,
+            "health": {"ok": alerts.is_empty(), "alerts": alerts},
+        }),
+    )?;
+    writeln!(writer)?;
+    Ok(())
 }
 
 fn run_stage_raw_copy(args: StageRawCopyArgs) -> Result<(), CliError> {
@@ -1711,10 +1851,6 @@ fn run_workflow<W: Write>(args: WorkflowArgs, writer: &mut W) -> Result<(), CliE
         WorkflowCommand::ProviderSessionDiagnose(args) => {
             workflow_provider_session_diagnose(args, writer)
         }
-        WorkflowCommand::PhotosImportHandoff(args) => workflow_photos_import_handoff(args, writer),
-        WorkflowCommand::PhotosImportHandoffRollback(args) => {
-            workflow_photos_import_handoff_rollback(args, writer)
-        }
         WorkflowCommand::UploadVerified(args) => workflow_upload_verified(args),
         WorkflowCommand::UploadedHeicDeletePlan(args) => {
             workflow_uploaded_heic_delete_plan(args, writer)
@@ -1743,6 +1879,8 @@ fn run_monitor<W: Write>(args: MonitorArgs, writer: &mut W) -> Result<(), CliErr
         MonitorCommand::Run(args) => monitor_run(args, writer),
         MonitorCommand::Stats(args) => monitor_stats(args, writer),
         MonitorCommand::Queue(args) => monitor_queue(args, writer),
+        MonitorCommand::DeleteStateReadback(args) => monitor_delete_state_readback(args, writer),
+        MonitorCommand::HeldDeleteDryRun(args) => monitor_held_delete_dry_run(args, writer),
         MonitorCommand::Tui(args) => monitor_tui(args, writer),
         MonitorCommand::OriginalAssetsAudit(args) => monitor_original_assets_audit(args, writer),
         MonitorCommand::OriginalAssetsReconcile(args) => {
@@ -4618,6 +4756,7 @@ mod upload_verified_reverify_tests {
                 filename: format!("{asset_id}.dng"),
                 size_bytes: raw_bytes.len() as u64,
                 matched_raw_sha256: raw_sha256,
+                raw_resource_count: None,
             },
         )
         .expect("original proof");
@@ -8869,6 +9008,111 @@ fn stats_with_verified_metrics(mut stats: MonitorStats, metrics: &VerifiedMetric
     stats
 }
 
+fn monitor_held_delete_dry_run<W: Write>(
+    args: MonitorHeldDeleteDryRunArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    let mut manifest =
+        crate::manifest::Manifest::load(&args.manifest_copy).map_err(MonitorError::from)?;
+    let session = load_cloudkit_delete_session(&args.session)?;
+    let totals = crate::monitor::dry_run_held_deletes(&mut manifest, &session)?;
+    serde_json::to_writer_pretty(&mut *writer, &totals)?;
+    writeln!(writer)?;
+    Ok(())
+}
+
+fn monitor_delete_state_readback<W: Write>(
+    args: MonitorDeleteStateReadbackArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    let items: Vec<DeleteStateReadbackItem> =
+        serde_json::from_reader(fs::File::open(&args.requests)?)?;
+    let session = load_cloudkit_delete_session(&args.session)?;
+    let mut grouped: BTreeMap<CloudKitLibraryDestination, Vec<DeleteStateReadbackItem>> =
+        BTreeMap::new();
+    for item in items {
+        grouped
+            .entry(CloudKitLibraryDestination {
+                database_scope: item.database_scope,
+                zone_name: item.zone_name.clone(),
+                owner_record_name: item.owner_record_name.clone(),
+            })
+            .or_default()
+            .push(item);
+    }
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    for (destination, items) in grouped {
+        let destination_session = session.bound_to(&destination)?;
+        for chunk in items.chunks(100) {
+            let request = CloudKitDeleteBatchRequest {
+                requests: chunk
+                    .iter()
+                    .map(|item| CloudKitDeleteRequest {
+                        record_name: item.record_name.clone(),
+                        record_change_tag: item.record_change_tag.clone(),
+                        database_scope: item.database_scope,
+                        zone_name: item.zone_name.clone(),
+                        owner_record_name: item.owner_record_name.clone(),
+                    })
+                    .collect(),
+            };
+            let described = client.describe_delete_lookup(&destination_session, &request)?;
+            let strict = client
+                .lookup_delete_states(&destination_session, &request)
+                .map(|lookup| {
+                    serde_json::json!({
+                        "confirmed_deleted": lookup.confirmed_deleted.iter().map(|outcome| outcome.record_name.clone()).collect::<Vec<_>>(),
+                        "unconfirmed": lookup.unconfirmed.iter().map(|request| request.record_name.clone()).collect::<Vec<_>>(),
+                    })
+                })
+                .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
+            let recently_deleted = if args.recently_deleted {
+                client
+                    .lookup_recently_deleted(
+                        &destination_session,
+                        &request,
+                        CLI_RECENTLY_DELETED_START_RANK,
+                        CLI_RECENTLY_DELETED_PAGE_SIZE,
+                        CLI_RECENTLY_DELETED_MAX_PAGES,
+                    )
+                    .map(|lookup| {
+                        serde_json::json!({
+                            "confirmed": lookup.confirmed.iter().map(|proof| proof.record_name.clone()).collect::<Vec<_>>(),
+                            "unconfirmed": lookup.unconfirmed.iter().map(|request| request.record_name.clone()).collect::<Vec<_>>(),
+                        })
+                    })
+                    .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}))
+            } else {
+                serde_json::Value::Null
+            };
+            let assets: Vec<serde_json::Value> = chunk
+                .iter()
+                .zip(described)
+                .map(|(item, described)| serde_json::json!({"asset_id": item.asset_id, "lookup": described}))
+                .collect();
+            serde_json::to_writer(
+                &mut *writer,
+                &serde_json::json!({
+                    "zone_name": destination.zone_name,
+                    "database_scope": destination.database_scope,
+                    "assets": assets,
+                    "strict_lookup": strict,
+                    "recently_deleted": recently_deleted,
+                }),
+            )?;
+            writeln!(writer)?;
+        }
+    }
+    Ok(())
+}
+
 fn monitor_queue<W: Write>(args: MonitorQueueArgs, writer: &mut W) -> Result<(), CliError> {
     let config = MonitorConfig::load(&args.config)?;
     let manifest = load_operational_manifest(&config.manifest_path)?;
@@ -9113,12 +9357,6 @@ fn queue_next_stage_for_record(
     if crate::operation_hold::blocks_scheduled_remote_mutation(record) {
         return Some("held_remote_operation");
     }
-    if record
-        .proofs
-        .contains_key(crate::photos_import_handoff::PHOTOS_IMPORT_HANDOFF_PROOF)
-    {
-        return Some("photos_import_handoff");
-    }
     if record.state == State::UploadVerified {
         return match icloudpd_local_mirror_proof_disposition(manifest, &record.asset_id) {
             IcloudpdLocalMirrorProofDisposition::Current if config.auto_delete => {
@@ -9181,7 +9419,46 @@ mod upload_proof_child_protocol_tests {
             expected_record_updated_at: record.updated_at.clone(),
             expected_record_sha256: upload_proof_child_record_sha256(record).unwrap(),
             session_path: session_path.to_path_buf(),
+            own_account_session_path: None,
+            shared_placement_journal_dir: None,
+            capture_tolerance_seconds: None,
         }
+    }
+
+    #[test]
+    fn private_upload_child_input_without_own_account_path_still_decodes() {
+        let json = serde_json::json!({
+            "version": UPLOAD_PROOF_CHILD_PROTOCOL_VERSION,
+            "asset_id": "a",
+            "trusted_state_manifest_path": "/m.json",
+            "expected_state": "conversion_verified",
+            "expected_record_updated_at": "1.000000000Z",
+            "expected_record_sha256": "0".repeat(64),
+            "session_path": "/s.json",
+        });
+        let input: UploadProofChildInput = serde_json::from_value(json).unwrap();
+        assert!(input.own_account_session_path.is_none());
+    }
+
+    #[test]
+    fn private_upload_child_registers_own_account_first_and_fails_closed_on_a_bad_session() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let manifest_path = tempdir.path().join("manifest.json");
+        let store =
+            AssetStateStore::open_writer(&manifest_path, "test-writer", Duration::from_secs(30))
+                .unwrap();
+        let mut record = AssetRecord::new("asset", tempdir.path().join("asset.DNG"));
+        record.state = State::ConversionVerified;
+        store.persist_record_trusted(&record).unwrap();
+        let persisted = store.load().unwrap().get("asset").unwrap().clone();
+        let mut input = child_input(
+            &manifest_path,
+            &persisted,
+            &tempdir.path().join("missing-session.json"),
+        );
+        input.own_account_session_path = Some(tempdir.path().join("missing-own-session.json"));
+        let error = run_child(&input).expect_err("an unusable own-account session must fail");
+        assert!(matches!(error, CliError::Upload(_)), "{error:?}");
     }
 
     fn run_child(input: &UploadProofChildInput) -> Result<(), CliError> {
@@ -11233,17 +11510,29 @@ fn workflow_heic_verified(args: WorkflowHeicVerifiedArgs) -> Result<(), CliError
 }
 
 fn workflow_upload_heic(args: WorkflowUploadHeicArgs) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    register_shared_placement_from_args(
+        args.shared_placement_journal.clone(),
+        args.capture_tolerance_seconds,
+    )?;
     let mut manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let baseline = manifest.clone();
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &args.asset_id)?;
-    let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?;
+    let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?.with_capture_time(
+        crate::workflow::source_capture_unix_seconds(&manifest, &args.asset_id),
+    );
     load_upload_session(&args.session)?;
     let destination = upload_destination_for_asset(&manifest, &args.asset_id)?;
-    let response = run_icloud_upload(&IcloudUploadRequest {
-        session_path: args.session,
-        heic_source,
-        destination,
-    })?;
+    let response = crate::shared_placement::upload_verified_heic_for_destination(
+        &manifest,
+        &args.asset_id,
+        &heic,
+        &heic_source,
+        &args.session,
+        &destination,
+    )?;
     let proof = build_upload_proof(&heic, &response)?;
     record_upload_proof(&mut manifest, &args.asset_id, proof)?;
     save_manifest_changes(&baseline, &manifest, &args.manifest)
@@ -11253,16 +11542,28 @@ fn workflow_upload_heic_proof<W: Write>(
     args: WorkflowUploadHeicArgs,
     writer: &mut W,
 ) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    register_shared_placement_from_args(
+        args.shared_placement_journal.clone(),
+        args.capture_tolerance_seconds,
+    )?;
     let manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let heic = crate::workflow::ensure_upload_dispatch_allowed(&manifest, &args.asset_id)?;
-    let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?;
+    let heic_source = VerifiedUploadSource::from_verified_heic(&heic)?.with_capture_time(
+        crate::workflow::source_capture_unix_seconds(&manifest, &args.asset_id),
+    );
     load_upload_session(&args.session)?;
     let destination = upload_destination_for_asset(&manifest, &args.asset_id)?;
-    let response = run_icloud_upload(&IcloudUploadRequest {
-        session_path: args.session,
-        heic_source,
-        destination,
-    })?;
+    let response = crate::shared_placement::upload_verified_heic_for_destination(
+        &manifest,
+        &args.asset_id,
+        &heic,
+        &heic_source,
+        &args.session,
+        &destination,
+    )?;
     let proof = build_upload_proof(&heic, &response)?;
     write_upload_proof_output(writer, &proof, &response.timings)
 }
@@ -11331,49 +11632,6 @@ fn workflow_provider_session_diagnose<W: Write>(
     Ok(())
 }
 
-#[derive(Debug, Args)]
-struct WorkflowPhotosImportHandoffArgs {
-    #[arg(long, value_name = "PATH")]
-    manifest: PathBuf,
-    #[arg(long)]
-    asset_id: String,
-    #[arg(long, value_name = "DIR")]
-    handoff_dir: PathBuf,
-}
-
-fn workflow_photos_import_handoff<W: Write>(
-    args: WorkflowPhotosImportHandoffArgs,
-    writer: &mut W,
-) -> Result<(), CliError> {
-    let mut manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
-    let baseline = manifest.clone();
-    let report = crate::photos_import_handoff::stage_verified_heic_for_photos_import(
-        &mut manifest,
-        &args.asset_id,
-        &args.handoff_dir,
-    )?;
-    save_manifest_changes(&baseline, &manifest, &args.manifest)?;
-    serde_json::to_writer_pretty(&mut *writer, &report)?;
-    writeln!(writer)?;
-    Ok(())
-}
-
-fn workflow_photos_import_handoff_rollback<W: Write>(
-    args: WorkflowAssetArgs,
-    writer: &mut W,
-) -> Result<(), CliError> {
-    let mut manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
-    let baseline = manifest.clone();
-    let report = crate::photos_import_handoff::rollback_photos_import_handoff(
-        &mut manifest,
-        &args.asset_id,
-    )?;
-    save_manifest_changes(&baseline, &manifest, &args.manifest)?;
-    serde_json::to_writer_pretty(&mut *writer, &report)?;
-    writeln!(writer)?;
-    Ok(())
-}
-
 fn workflow_upload_verified(args: WorkflowUploadVerifiedArgs) -> Result<(), CliError> {
     let mut manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let baseline = manifest.clone();
@@ -11421,18 +11679,14 @@ fn workflow_delete_uploaded_heic(args: WorkflowDeleteUploadedHeicArgs) -> Result
     let session = load_cloudkit_delete_session(&args.session)?;
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
-    let resolved = client.resolve_uploaded_heic_asset(&session, &request)?;
-    let outcome = client.delete_cpl_asset(
-        &session,
-        &CloudKitDeleteRequest {
-            record_name: resolved.record_name.clone(),
-            record_change_tag: resolved.record_change_tag.clone(),
-            database_scope: request.database_scope,
-            zone_name: request.zone_name.clone(),
-            owner_record_name: request.owner_record_name.clone(),
-        },
+    let target = client.resolve_uploaded_heic_delete_target(&session, &request)?;
+    let outcome = client.delete_uploaded_heic(&session, &target)?;
+    record_uploaded_heic_delete(
+        &mut manifest,
+        &args.asset_id,
+        target.into_resolved(),
+        outcome,
     )?;
-    record_uploaded_heic_delete(&mut manifest, &args.asset_id, resolved, outcome)?;
     save_manifest_changes(&baseline, &manifest, &args.manifest)
 }
 
@@ -11498,6 +11752,7 @@ fn workflow_original_asset_verified(
             filename: args.filename,
             size_bytes: args.size_bytes,
             matched_raw_sha256: args.matched_raw_sha256,
+            raw_resource_count: None,
         },
     )?;
     save_manifest_changes(&baseline, &manifest, &args.manifest)
@@ -11686,17 +11941,256 @@ fn workflow_delete_plan<W: Write>(args: WorkflowAssetArgs, writer: &mut W) -> Re
     Ok(())
 }
 
+fn lookup_cli_recently_deleted_proof<T>(
+    client: &mut CloudKitDeleteClient<T>,
+    session: &CloudKitDeleteSession,
+    request: &CloudKitDeleteBatchRequest,
+) -> Result<CloudKitRecentlyDeletedProof, CliError>
+where
+    T: CloudKitDeleteTransport + CloudKitOriginalAssetReadTransport,
+{
+    let lookup = client.lookup_recently_deleted(
+        session,
+        request,
+        CLI_RECENTLY_DELETED_START_RANK,
+        CLI_RECENTLY_DELETED_PAGE_SIZE,
+        CLI_RECENTLY_DELETED_MAX_PAGES,
+    )?;
+    if !lookup.unconfirmed.is_empty() || lookup.confirmed.len() != 1 {
+        return Err(CliError::Upload(
+            UploadError::InvalidCloudKitRecentlyDeletedResponse(
+                "Recently Deleted query did not prove exactly one requested original asset",
+            ),
+        ));
+    }
+    lookup.confirmed.into_iter().next().ok_or(CliError::Upload(
+        UploadError::InvalidCloudKitRecentlyDeletedResponse(
+            "Recently Deleted query returned no proof",
+        ),
+    ))
+}
+
+fn hold_cli_delete_for_review(
+    baseline: &Manifest,
+    manifest: &mut Manifest,
+    manifest_path: &Path,
+    asset_id: &str,
+    message: &str,
+) -> Result<(), CliError> {
+    hold_delete_for_review(
+        manifest,
+        asset_id,
+        message,
+        serde_json::json!({
+            "disposition": "needs_review",
+            "reason": message,
+        }),
+    )?;
+    save_manifest_changes(baseline, manifest, manifest_path)
+}
+
 fn workflow_delete_execute(args: WorkflowDeleteExecuteArgs) -> Result<(), CliError> {
     let mut manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
     let baseline = manifest.clone();
     crate::workflow::ensure_remote_mutation_allowed(&manifest, &args.asset_id)?;
-    let request = approved_original_delete_request(&manifest, &args.asset_id)?;
+    let prevalidated = prevalidate_approved_original_delete(&manifest, &args.asset_id)?;
+    let uploaded_heic = uploaded_heic_delete_request(&manifest, &args.asset_id)?;
     let session = load_cloudkit_delete_session(&args.session)?;
+    let mut destination_session = session.clone();
+    destination_session.database_scope = prevalidated.request().database_scope;
+    destination_session.zone = CloudKitLibraryDestination {
+        database_scope: prevalidated.request().database_scope,
+        zone_name: prevalidated.request().zone_name.clone(),
+        owner_record_name: prevalidated.request().owner_record_name.clone(),
+    };
+
+    // The replacement must still exist remotely and match the expected local
+    // HEIC immediately before the original delete is submitted.
+    let heic_transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut heic_client = CloudKitUploadedHeicReadClient::new(heic_transport);
+    let resolved = heic_client.resolve_uploaded_heic_asset(&destination_session, &uploaded_heic)?;
+    let remote = crate::delete_authority::RemoteHeicLive::from_resolved(&prevalidated, &resolved)?;
+    let mirror = crate::delete_authority::MirrorOnNas::recheck(&prevalidated)?;
+    let authorized =
+        crate::delete_authority::DeleteAuthorized::authorize(prevalidated, mirror, remote)?;
+    let batch =
+        crate::delete_authority::AuthorizedDeleteBatch::new(&[&authorized], 1).map_err(|_| {
+            CliError::Upload(UploadError::InvalidCloudKitDeleteRequest(
+                "authorized delete batch could not be built",
+            ))
+        })?;
+    let request = batch.request().clone();
+
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
-    let outcome = client.delete_original(&session, &request)?;
-    record_delete_execution(&mut manifest, &args.asset_id, outcome)?;
+    let send = client.delete_originals_batch_with_preflight(&destination_session, &batch, |_| {
+        authorized
+            .prevalidated()
+            .validate_live_raw(Duration::from_secs(30))
+    });
+    let prevalidated = authorized.into_prevalidated();
+    match send {
+        Ok(mut outcomes) => {
+            if outcomes.len() != 1 {
+                let error = CliError::Upload(UploadError::InvalidCloudKitDeleteResponse(
+                    "original delete returned an unexpected number of outcomes",
+                ));
+                quarantine_cli_delete_effect_unknown(
+                    &baseline,
+                    &mut manifest,
+                    &args.manifest,
+                    &args.asset_id,
+                    "CloudKit delete returned an unpaired outcome; reconcile before retrying",
+                )?;
+                return Err(error);
+            }
+            let recently_deleted_proof = match lookup_cli_recently_deleted_proof(
+                &mut client,
+                &destination_session,
+                &request,
+            ) {
+                Ok(proof) => proof,
+                Err(error) => {
+                    let message = format!(
+                        "CloudKit original delete was dispatched but independent Recently Deleted proof failed: {error}"
+                    );
+                    hold_cli_delete_for_review(
+                        &baseline,
+                        &mut manifest,
+                        &args.manifest,
+                        &args.asset_id,
+                        &message,
+                    )?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = record_prevalidated_delete_execution_with_recently_deleted_proof(
+                &mut manifest,
+                prevalidated,
+                outcomes.remove(0),
+                Some(recently_deleted_proof),
+            ) {
+                let cli_error = CliError::Workflow(error);
+                quarantine_cli_delete_effect_unknown(
+                    &baseline,
+                    &mut manifest,
+                    &args.manifest,
+                    &args.asset_id,
+                    "CloudKit delete succeeded remotely but local state could not be committed; reconcile before retrying",
+                )?;
+                return Err(cli_error);
+            }
+        }
+        Err(CloudKitDeleteBatchSendError::InvalidRequest(error)) => {
+            return Err(CliError::Upload(error));
+        }
+        Err(CloudKitDeleteBatchSendError::Preflight(error)) => {
+            return Err(CliError::Workflow(error));
+        }
+        Err(CloudKitDeleteBatchSendError::Remote(modify_error)) => {
+            // A remote transport failure leaves the effect unknown. Perform
+            // exactly one read-only reconciliation and never blindly retry.
+            match client.lookup_delete_states(&destination_session, &request) {
+                Ok(lookup)
+                    if lookup.unconfirmed.is_empty() && lookup.confirmed_deleted.len() == 1 =>
+                {
+                    let recently_deleted_proof = match lookup_cli_recently_deleted_proof(
+                        &mut client,
+                        &destination_session,
+                        &request,
+                    ) {
+                        Ok(proof) => proof,
+                        Err(error) => {
+                            let message = format!(
+                                "CloudKit original delete may have been dispatched but independent Recently Deleted proof failed: {error}"
+                            );
+                            hold_cli_delete_for_review(
+                                &baseline,
+                                &mut manifest,
+                                &args.manifest,
+                                &args.asset_id,
+                                &message,
+                            )?;
+                            return Err(error);
+                        }
+                    };
+                    let reconciliation = match prepare_delete_reconciliation(
+                        &manifest,
+                        &args.asset_id,
+                    ) {
+                        Ok(reconciliation) => reconciliation,
+                        Err(error) => {
+                            let cli_error = CliError::Workflow(error);
+                            quarantine_cli_delete_effect_unknown(
+                                &baseline,
+                                &mut manifest,
+                                &args.manifest,
+                                &args.asset_id,
+                                "CloudKit delete was confirmed but local reconciliation could not be prepared",
+                            )?;
+                            return Err(cli_error);
+                        }
+                    };
+                    if let Err(error) =
+                        record_reconciled_delete_execution_with_recently_deleted_proof(
+                            &mut manifest,
+                            reconciliation,
+                            lookup
+                                .confirmed_deleted
+                                .into_iter()
+                                .next()
+                                .expect("one outcome"),
+                            Some(recently_deleted_proof),
+                        )
+                    {
+                        let cli_error = CliError::Workflow(error);
+                        quarantine_cli_delete_effect_unknown(
+                            &baseline,
+                            &mut manifest,
+                            &args.manifest,
+                            &args.asset_id,
+                            "CloudKit delete was confirmed but local reconciliation could not be committed",
+                        )?;
+                        return Err(cli_error);
+                    }
+                }
+                Ok(_) => {
+                    let message = if modify_error.is_reauthentication_required() {
+                        "CloudKit delete effect is unknown; obtain a fresh authenticated session before retrying"
+                    } else {
+                        "CloudKit delete effect is unknown; refusing an automatic retry"
+                    };
+                    record_stage_failure(&mut manifest, &args.asset_id, "delete", message)?;
+                    save_manifest_changes(&baseline, &manifest, &args.manifest)?;
+                    return Err(CliError::Upload(modify_error));
+                }
+                Err(lookup_error) => {
+                    let message = if modify_error.is_reauthentication_required()
+                        || lookup_error.is_reauthentication_required()
+                    {
+                        "CloudKit delete effect is unknown; obtain a fresh authenticated session before retrying"
+                    } else {
+                        "CloudKit delete effect is unknown; refusing an automatic retry"
+                    };
+                    record_stage_failure(&mut manifest, &args.asset_id, "delete", message)?;
+                    save_manifest_changes(&baseline, &manifest, &args.manifest)?;
+                    return Err(CliError::Upload(lookup_error));
+                }
+            }
+        }
+    }
     save_manifest_changes(&baseline, &manifest, &args.manifest)
+}
+
+fn quarantine_cli_delete_effect_unknown(
+    baseline: &Manifest,
+    manifest: &mut Manifest,
+    manifest_path: &Path,
+    asset_id: &str,
+    message: &str,
+) -> Result<(), CliError> {
+    record_stage_failure(manifest, asset_id, "delete", message)?;
+    save_manifest_changes(baseline, manifest, manifest_path)
 }
 
 fn load_manifest_for_write(path: &Path) -> Result<Manifest, CliError> {
@@ -13117,6 +13611,7 @@ mod original_assets_audit_tests {
                             filename: target.filename,
                             size_bytes: target.raw_size_bytes,
                             matched_raw_sha256: target.matched_raw_sha256,
+                            raw_resource_count: None,
                         },
                     },
                 },
@@ -13491,6 +13986,7 @@ mod original_assets_audit_tests {
                                     filename: "asset.DNG".to_string(),
                                     size_bytes: 1,
                                     matched_raw_sha256: "sha".to_string(),
+                                    raw_resource_count: None,
                                 },
                             },
                         },
@@ -13839,6 +14335,7 @@ mod original_assets_audit_tests {
                     filename: target.filename.clone(),
                     size_bytes: target.raw_size_bytes,
                     matched_raw_sha256: target.matched_raw_sha256.clone(),
+                    raw_resource_count: None,
                 },
             },
         }
@@ -14622,6 +15119,7 @@ mod per_photo_persistence_tests {
                     filename: format!("{asset_id}.dng"),
                     size_bytes: 42,
                     matched_raw_sha256: raw_sha(),
+                    raw_resource_count: None,
                 },
             )
             .unwrap();
