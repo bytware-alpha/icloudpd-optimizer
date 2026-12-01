@@ -23,3 +23,14 @@ generated, 1,106,688 distinct, depth 46, safety and liveness, no errors.
 `MCLarge.cfg` (4 assets over both lanes, cap 2, 2 retries, 1 crash), safety
 only: 1,792,652,628 states generated, 197,965,202 distinct, depth 64, complete
 search, no errors (TLC, 40 min).
+
+Single-photo hold (Resolve step with a bad asset; `BadNeverDeleted`,
+`BadDoesNotBlock`), checked 2026-11-30:
+- `MC.cfg` (a2 bad, shares the main lane with a1): 79,075 generated, 15,840
+  distinct, depth 35, safety + liveness, no errors.
+- `MCAllGood.cfg` (no bad assets): 7,299,503 generated, 1,076,416 distinct,
+  depth 45, safety + liveness, no errors.
+- `MCLarge.cfg` (4 assets, a2 bad, safety only): 16,234,014 generated,
+  2,275,182 distinct, depth 51, no errors.
+- `MCBlocking.cfg` (old behavior: one bad asset fails the batch): TLC finds a
+  liveness counter-example, as intended.
