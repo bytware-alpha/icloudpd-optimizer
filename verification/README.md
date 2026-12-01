@@ -23,3 +23,24 @@ generated, 1,106,688 distinct, depth 46, safety and liveness, no errors.
 `MCLarge.cfg` (4 assets over both lanes, cap 2, 2 retries, 1 crash), safety
 only: 1,792,652,628 states generated, 197,965,202 distinct, depth 64, complete
 search, no errors (TLC, 40 min).
+
+## Video replacement safety
+
+Run `just verify-tla VideoReplacement` for the video replacement model.
+It explores one prepared original, two revisions per record, one abstract
+grace-period tick, and four readback identities. It checks the final local rehash of the
+exact original archive and the readback of the distinct replacement in
+the same library. The model assumes a single authenticated backend that
+binds the exact upload receipt to the operation ID and uses active
+revisions to identify immutable bytes. It abstracts the final local
+checks and the backend's atomic active revision checks and move to
+Recently Deleted as one step. The archive check covers the bytes at
+dispatch. Later changes to the archive are outside that guarantee.
+The model includes missing, corrupt, and ambiguous evidence, including
+changes after authorization. Each preparation allows one send, and
+confirmation requires a separate lookup of the exact original revision.
+
+Run `cargo test --locked` for the local harness. TLC checks the finite
+protocol model, and the emulator exercises client behavior against local
+fixtures. Apple Photos and CloudKit compatibility require separate live
+verification.

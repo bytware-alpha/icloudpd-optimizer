@@ -2574,6 +2574,8 @@ fn cloudkit_original_asset_inventory_fingerprint(
 
 pub struct ReqwestPhotosUploadTransport {
     client: reqwest::blocking::Client,
+    #[cfg(test)]
+    endpoint_override: Option<Url>,
 }
 
 const BLOCKING_CLIENT_POOL_IDLE_PER_HOST: usize = 2;
@@ -2581,6 +2583,12 @@ const BLOCKING_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 const BLOCKING_CLIENT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 fn blocking_verified_client() -> Result<reqwest::blocking::Client, UploadError> {
+    verified_client_builder()
+        .build()
+        .map_err(|source| UploadError::HttpClient { source })
+}
+
+fn verified_client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(BLOCKING_CLIENT_TIMEOUT)
@@ -2588,14 +2596,42 @@ fn blocking_verified_client() -> Result<reqwest::blocking::Client, UploadError> 
         .pool_max_idle_per_host(BLOCKING_CLIENT_POOL_IDLE_PER_HOST)
         .tcp_keepalive(BLOCKING_CLIENT_TCP_KEEPALIVE)
         .http1_only()
+}
+
+#[cfg(test)]
+fn loopback_client(endpoint: &Url) -> Result<reqwest::blocking::Client, UploadError> {
+    validate_loopback_test_endpoint(endpoint)?;
+    verified_client_builder()
+        .no_proxy()
         .build()
         .map_err(|source| UploadError::HttpClient { source })
+}
+
+// Preserve the production URL's path and query while routing the HTTP request
+// on a test transport to its own loopback listener.
+#[cfg(test)]
+fn loopback_request_url(url: Url, endpoint: Option<&Url>) -> Url {
+    let Some(endpoint) = endpoint else { return url };
+    let mut local = endpoint.clone();
+    local.set_path(url.path());
+    local.set_query(url.query());
+    local
 }
 
 impl ReqwestPhotosUploadTransport {
     pub fn new() -> Result<Self, UploadError> {
         Ok(Self {
             client: blocking_verified_client()?,
+            #[cfg(test)]
+            endpoint_override: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_loopback_test(endpoint: Url) -> Result<Self, UploadError> {
+        Ok(Self {
+            client: loopback_client(&endpoint)?,
+            endpoint_override: Some(endpoint),
         })
     }
 }
@@ -2608,6 +2644,8 @@ impl PhotosUploadTransport for ReqwestPhotosUploadTransport {
         payload: Value,
     ) -> Result<Value, UploadError> {
         let url = photosupload_service_url(session, endpoint)?;
+        #[cfg(test)]
+        let url = loopback_request_url(url, self.endpoint_override.as_ref());
         let response = self
             .client
             .post(url)
@@ -2630,11 +2668,14 @@ impl PhotosUploadTransport for ReqwestPhotosUploadTransport {
         heic_size: u64,
     ) -> Result<(SingleFileUploadRequest, String, u64), UploadError> {
         validate_signed_upload_url(upload_url)?;
+        let upload_url = upload_url.clone();
+        #[cfg(test)]
+        let upload_url = loopback_request_url(upload_url, self.endpoint_override.as_ref());
         let progress = Arc::new(Mutex::new(HashProgress::default()));
         let reader = HashingFile::new(heic_file, Arc::clone(&progress));
         let response = self
             .client
-            .post(upload_url.clone())
+            .post(upload_url)
             .header(reqwest::header::CONTENT_TYPE, "text/plain")
             .header(reqwest::header::CONTENT_LENGTH, heic_size)
             .header(reqwest::header::COOKIE, cookie_header(session)?)
@@ -2661,6 +2702,8 @@ impl PhotosUploadTransport for ReqwestPhotosUploadTransport {
 
 struct ReqwestCloudKitTransport {
     client: reqwest::blocking::Client,
+    #[cfg(test)]
+    endpoint_override: Option<Url>,
 }
 
 const CLOUDKIT_ORIGIN: &str = "https://www.icloud.com";
@@ -2671,6 +2714,16 @@ impl ReqwestCloudKitTransport {
     pub fn new() -> Result<Self, UploadError> {
         Ok(Self {
             client: blocking_verified_client()?,
+            #[cfg(test)]
+            endpoint_override: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn new_for_loopback_test(endpoint: Url) -> Result<Self, UploadError> {
+        Ok(Self {
+            client: loopback_client(&endpoint)?,
+            endpoint_override: Some(endpoint),
         })
     }
 
@@ -2683,6 +2736,8 @@ impl ReqwestCloudKitTransport {
         parse_response: fn(reqwest::blocking::Response, &'static str) -> Result<Value, UploadError>,
     ) -> Result<Value, UploadError> {
         session.validate()?;
+        #[cfg(test)]
+        let url = loopback_request_url(url, self.endpoint_override.as_ref());
         let response = self
             .client
             .post(url)
@@ -2711,9 +2766,12 @@ impl ReqwestCloudKitTransport {
     ) -> Result<CloudKitResourceDownload, UploadError> {
         validate_cloudkit_resource_download_url(download_url)?;
         session.validate()?;
+        let download_url = download_url.clone();
+        #[cfg(test)]
+        let download_url = loopback_request_url(download_url, self.endpoint_override.as_ref());
         let mut response = self
             .client
-            .get(download_url.clone())
+            .get(download_url)
             .headers(cloudkit_resource_download_headers(session)?)
             .send()
             .map_err(|source| UploadError::Network {
@@ -2801,9 +2859,12 @@ impl ReqwestCloudKitTransport {
         session
             .validate()
             .map_err(|_| AdjustedSourceError::DownloadTransport)?;
+        let download_url = download_url.clone();
+        #[cfg(test)]
+        let download_url = loopback_request_url(download_url, self.endpoint_override.as_ref());
         let mut response = self
             .client
-            .get(download_url.clone())
+            .get(download_url)
             .headers(cloudkit_adjusted_resource_download_headers())
             .send()
             .map_err(|_| AdjustedSourceError::DownloadTransport)?;
@@ -2862,6 +2923,13 @@ impl ReqwestCloudKitDeleteTransport {
     pub fn new() -> Result<Self, UploadError> {
         Ok(Self {
             transport: ReqwestCloudKitTransport::new()?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_loopback_test(endpoint: Url) -> Result<Self, UploadError> {
+        Ok(Self {
+            transport: ReqwestCloudKitTransport::new_for_loopback_test(endpoint)?,
         })
     }
 }
@@ -2955,54 +3023,20 @@ impl CloudKitUploadedHeicReadTransport for ReqwestCloudKitDeleteTransport {
 /// ```
 pub struct ReqwestCloudKitReadTransport {
     transport: ReqwestCloudKitTransport,
-    #[cfg(test)]
-    endpoint_override: Option<Url>,
 }
 
 impl ReqwestCloudKitReadTransport {
     pub fn new() -> Result<Self, UploadError> {
         Ok(Self {
             transport: ReqwestCloudKitTransport::new()?,
-            #[cfg(test)]
-            endpoint_override: None,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_loopback_test(endpoint: Url) -> Result<Self, UploadError> {
-        validate_loopback_test_endpoint(&endpoint)?;
         Ok(Self {
-            transport: ReqwestCloudKitTransport::new()?,
-            endpoint_override: Some(endpoint),
+            transport: ReqwestCloudKitTransport::new_for_loopback_test(endpoint)?,
         })
-    }
-
-    fn records_query_url(
-        &self,
-        session: &CloudKitDeleteSession,
-        database_scope: CloudKitDatabaseScope,
-    ) -> Result<Url, UploadError> {
-        #[cfg(test)]
-        if let Some(endpoint) = &self.endpoint_override {
-            return cloudkit_records_query_url_with_base(session, endpoint.clone(), database_scope);
-        }
-        cloudkit_records_query_url(session, database_scope)
-    }
-
-    fn records_lookup_url(
-        &self,
-        session: &CloudKitDeleteSession,
-        database_scope: CloudKitDatabaseScope,
-    ) -> Result<Url, UploadError> {
-        #[cfg(test)]
-        if let Some(endpoint) = &self.endpoint_override {
-            return cloudkit_records_lookup_url_with_base(
-                session,
-                endpoint.clone(),
-                database_scope,
-            );
-        }
-        cloudkit_records_lookup_url(session, database_scope)
     }
 }
 
@@ -3012,7 +3046,7 @@ impl CloudKitOriginalAssetReadTransport for ReqwestCloudKitReadTransport {
         session: &CloudKitDeleteSession,
         payload: Value,
     ) -> Result<Value, UploadError> {
-        let url = self.records_query_url(session, payload_database_scope(&payload, session))?;
+        let url = cloudkit_records_query_url(session, payload_database_scope(&payload, session))?;
         self.transport.post_records_json(
             session,
             url,
@@ -3039,7 +3073,7 @@ impl CloudKitUploadedHeicReadTransport for ReqwestCloudKitReadTransport {
         session: &CloudKitDeleteSession,
         payload: Value,
     ) -> Result<Value, UploadError> {
-        let url = self.records_lookup_url(session, payload_database_scope(&payload, session))?;
+        let url = cloudkit_records_lookup_url(session, payload_database_scope(&payload, session))?;
         self.transport.post_records_json(
             session,
             url,
@@ -3077,8 +3111,7 @@ impl CloudKitAdjustedSourceTransport for ReqwestCloudKitReadTransport {
         session: &CloudKitDeleteSession,
         payload: Value,
     ) -> Result<Value, AdjustedSourceError> {
-        let url = self
-            .records_lookup_url(session, payload_database_scope(&payload, session))
+        let url = cloudkit_records_lookup_url(session, payload_database_scope(&payload, session))
             .map_err(|_| AdjustedSourceError::LookupTransport)?;
         self.transport
             .post_records_json(
@@ -5621,14 +5654,7 @@ fn cloudkit_records_query_url(
     session: &CloudKitDeleteSession,
     database_scope: CloudKitDatabaseScope,
 ) -> Result<Url, UploadError> {
-    cloudkit_records_query_url_with_base(session, session.ckdatabasews_url.clone(), database_scope)
-}
-
-fn cloudkit_records_query_url_with_base(
-    session: &CloudKitDeleteSession,
-    mut base: Url,
-    database_scope: CloudKitDatabaseScope,
-) -> Result<Url, UploadError> {
+    let mut base = session.ckdatabasews_url.clone();
     base.set_path(&format!(
         "/database/1/com.apple.photos.cloud/production/{}/records/query",
         database_scope.as_str()
@@ -5648,26 +5674,6 @@ fn cloudkit_records_lookup_url(
     database_scope: CloudKitDatabaseScope,
 ) -> Result<Url, UploadError> {
     let mut base = session.ckdatabasews_url.clone();
-    base.set_path(&format!(
-        "/database/1/com.apple.photos.cloud/production/{}/records/lookup",
-        database_scope.as_str()
-    ));
-    {
-        let mut query = base.query_pairs_mut();
-        query.clear();
-        for param in &session.cloudkit_query_params {
-            query.append_pair(&param.name, &param.value);
-        }
-    }
-    Ok(base)
-}
-
-#[cfg(test)]
-fn cloudkit_records_lookup_url_with_base(
-    session: &CloudKitDeleteSession,
-    mut base: Url,
-    database_scope: CloudKitDatabaseScope,
-) -> Result<Url, UploadError> {
     base.set_path(&format!(
         "/database/1/com.apple.photos.cloud/production/{}/records/lookup",
         database_scope.as_str()
@@ -6493,6 +6499,8 @@ impl ReqwestPhotosUploadTransport {
         })?;
         url.set_path("/sharedlibrary/move");
         url.set_query(Some(&format!("dsid={}", session.dsid)));
+        #[cfg(test)]
+        let url = loopback_request_url(url, self.endpoint_override.as_ref());
         let response = self
             .client
             .post(url)
@@ -8155,7 +8163,7 @@ mod tests {
         );
     }
 
-    fn read_loopback_request(stream: &mut TcpStream) -> Vec<u8> {
+    pub(super) fn read_loopback_request(stream: &mut TcpStream) -> Vec<u8> {
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];
         let header_end = loop {
@@ -8187,7 +8195,12 @@ mod tests {
         request
     }
 
-    fn write_loopback_response(stream: &mut TcpStream, status: &str, body: &[u8], extra: &str) {
+    pub(super) fn write_loopback_response(
+        stream: &mut TcpStream,
+        status: &str,
+        body: &[u8],
+        extra: &str,
+    ) {
         write!(
             stream,
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
@@ -9071,3 +9084,7 @@ mod shared_library_move_tests {
 #[cfg(test)]
 #[path = "upload_delete_wire_tests.rs"]
 mod delete_wire_tests;
+
+#[cfg(test)]
+#[path = "upload_cloudkit_emulator_tests.rs"]
+mod cloudkit_emulator_tests;

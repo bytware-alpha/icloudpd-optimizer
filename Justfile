@@ -321,7 +321,7 @@ oci-image-smoke tag='icloudpd-optimizer:local' runtime='podman':
     {{runtime}} run --rm {{tag}} doctor --json
 
 # Machine-checked proofs of the delete chain (Kani + TLC + grep proof).
-verify: verify-paths verify-kani verify-tla
+verify: verify-paths verify-kani verify-tla (verify-tla 'VideoReplacement')
 
 # Grep proof: no delete path except the DeleteAuthorized token path.
 verify-paths:

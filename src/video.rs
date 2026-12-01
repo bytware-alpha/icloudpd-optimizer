@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -214,10 +214,10 @@ fn supported_dimensions(video: &Stream) -> bool {
         && height.is_multiple_of(2)
 }
 
-struct StagingDirectory(PathBuf);
+pub(crate) struct StagingDirectory(pub(crate) PathBuf);
 
 impl StagingDirectory {
-    fn new(parent: &Path) -> io::Result<Self> {
+    pub(crate) fn new(parent: &Path) -> io::Result<Self> {
         let path = parent.join(format!(".video-compress-{}", Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
@@ -384,9 +384,12 @@ fn container(path: &Path) -> Option<&'static str> {
 }
 
 fn fingerprint(path: &Path) -> io::Result<VideoFile> {
-    let mut file = File::open(path)?;
+    fingerprint_reader(File::open(path)?)
+}
+
+pub(crate) fn fingerprint_reader(mut reader: impl Read) -> io::Result<VideoFile> {
     let mut sha256 = Sha256::new();
-    let bytes = io::copy(&mut file, &mut sha256)?;
+    let bytes = io::copy(&mut reader, &mut sha256)?;
     Ok(VideoFile {
         bytes,
         sha256: format!("{:x}", sha256.finalize()),
