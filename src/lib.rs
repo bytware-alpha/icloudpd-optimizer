@@ -25,6 +25,7 @@ pub mod state_store;
 pub mod stats;
 mod strict_json;
 pub mod upload;
+pub mod video;
 pub mod workflow;
 
 #[cfg(test)]

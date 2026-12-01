@@ -222,6 +222,19 @@ enum Command {
     StageRawCopy(StageRawCopyArgs),
     #[command(about = "Print read-only savings, throughput and health statistics as JSON")]
     Stats(StatsArgs),
+    #[command(subcommand, about = "Optimize standalone local videos")]
+    Video(VideoCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum VideoCommand {
+    /// Compress a supported clip to HEVC and publish it only after verification.
+    Compress {
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1445,6 +1458,8 @@ pub enum CliError {
     WorkflowTargetUnavailable,
     #[error("conversion failed: {0}")]
     Conversion(#[from] ConversionExecutionError),
+    #[error("video compression failed: {0}")]
+    Video(#[from] crate::video::VideoError),
     #[error("upload failed: {0}")]
     Upload(#[from] UploadError),
     #[error("local mirror failed: {0}")]
@@ -1734,6 +1749,12 @@ fn run_with_writer<W: Write>(cli: Cli, writer: &mut W) -> Result<(), CliError> {
         Command::SmbCredentialProof(args) => run_smb_credential(args, false, writer),
         Command::StageRawCopy(args) => run_stage_raw_copy(args),
         Command::Stats(args) => run_stats(args, writer),
+        Command::Video(VideoCommand::Compress { input, output }) => {
+            let outcome = crate::video::compress(&input, &output)?;
+            serde_json::to_writer_pretty(&mut *writer, &outcome)?;
+            writeln!(writer)?;
+            Ok(())
+        }
     }
 }
 

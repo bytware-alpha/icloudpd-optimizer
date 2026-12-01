@@ -1,0 +1,16 @@
+FROM docker.io/library/alpine:3.24 AS builder
+RUN apk add --no-cache build-base cargo
+WORKDIR /src
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY vendor/smb2-0.13.0 ./vendor/smb2-0.13.0
+COPY src ./src
+RUN target="$(rustc --print host-tuple)" \
+  && ICLOUDPD_OPTIMIZER_UPSTREAM_DIR=/app RUSTFLAGS="-C target-feature=+crt-static" \
+    cargo build --release --locked --target "$target" \
+  && mkdir /out \
+  && cp "target/$target/release/icloudpd-optimizer" /out/
+
+FROM docker.io/icloudpd/icloudpd:1.35.0@sha256:ea674c058a416d2d35d93d58616ee9ce0bfd1f64df1a24aa1f4d0bd4e98bb487
+RUN apk add --no-cache ca-certificates exiftool ffmpeg imagemagick imagemagick-heic imagemagick-jpeg libheif-tools
+COPY --from=builder /out/icloudpd-optimizer /usr/local/bin/icloudpd-optimizer
+EXPOSE 8080

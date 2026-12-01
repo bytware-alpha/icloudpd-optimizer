@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Download iCloud Photos with iCloudPD and make smaller HEVC copies of local videos.">
+  <title>icloudpd-optimizer</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      color: CanvasText;
+      background: Canvas;
+      font: 1.0625rem/1.6 system-ui, sans-serif;
+      margin: 0;
+    }
+    main {
+      max-width: 44rem;
+      margin: auto;
+      padding: clamp(2rem, 8vw, 6rem) 1.25rem 3rem;
+    }
+    h1 {
+      font-size: clamp(1.75rem, 5vw, 3.25rem);
+      letter-spacing: -.04em;
+      line-height: 1.12;
+      margin: 0 0 1rem;
+      overflow-wrap: anywhere;
+    }
+    h2 { font-size: 1.2rem; margin: 2.5rem 0 .5rem; }
+    p { margin: 0 0 1rem; }
+    ul { margin: 0; padding-inline-start: 1.25rem; }
+    li + li { margin-top: .5rem; }
+    pre {
+      border: 1px solid GrayText;
+      border-radius: .5rem;
+      font-size: .875rem;
+      padding: .75rem 1rem;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>icloudpd-optimizer</h1>
+    <p>Download iCloud Photos with the official iCloudPD tool. Make smaller
+      HEVC copies of eligible videos while keeping the originals on your
+      own storage.</p>
+    <p><a href="https://github.com/bytware-alpha/icloudpd-optimizer#1-install">Install and download your first files</a></p>
+    <h2>Try it with a local video</h2>
+    <pre><code>icloudpd-optimizer video compress --input clip.mov --output clip-hevc.mp4</code></pre>
+    <p>The video command writes a local copy. Cloud replacement remains experimental.</p>
+    <h2>Already running iCloudPD?</h2>
+    <ul>
+      <li><a href="https://github.com/bytware-alpha/icloudpd-optimizer#switch-an-existing-icloudpd-setup">Switch an existing downloader or use the companion setup</a></li>
+      <li><a href="https://github.com/bytware-alpha/icloudpd-optimizer#build-the-official-image-variant">Build the official-image variant</a></li>
+      <li><a href="https://github.com/bytware-alpha/icloudpd-optimizer/blob/main/docs/archive-and-recovery.md">Read the archive and recovery reference</a></li>
+      <li><a href="https://github.com/bytware-alpha/icloudpd-optimizer">Browse the source on GitHub</a></li>
+    </ul>
+  </main>
+</body>
+</html>

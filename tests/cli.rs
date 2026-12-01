@@ -4999,10 +4999,17 @@ fn apple_container_packaging_surface_is_documented() {
 
     let readme = fs::read_to_string(repo_root.join("README.md")).expect("README should exist");
     assert!(readme.contains(
+        "container build --tag icloudpd-optimizer:local --file container/Containerfile.official ."
+    ));
+    assert!(readme.contains("(docs/archive-and-recovery.md)"));
+
+    let archive_reference = fs::read_to_string(repo_root.join("docs/archive-and-recovery.md"))
+        .expect("archive and recovery reference should exist");
+    assert!(archive_reference.contains(
         "container build --tag icloudpd-optimizer:local --file container/Containerfile ."
     ));
-    assert!(readme.contains("OCI"));
-    assert!(readme.contains("Linux OCI runtimes"));
+    assert!(archive_reference.contains("OCI"));
+    assert!(archive_reference.contains("Linux OCI runtimes"));
 }
 
 #[test]
@@ -5426,12 +5433,13 @@ fn macos_app_packaging_surface_is_documented() {
     assert!(justfile.contains("wait_for_dashboard_hosts"));
     assert!(justfile.contains("open \"$installed_app\""));
 
-    let readme = fs::read_to_string(repo_root.join("README.md")).expect("README should exist");
-    assert!(readme.contains("just macos-app-install"));
-    assert!(readme.contains("just macos-app-launch"));
-    assert!(readme.contains("just macos-app-service-install"));
-    assert!(readme.contains("just macos-app-verify"));
-    assert!(readme.contains("Library/Application Support/iCloudPD Optimizer/Service"));
+    let archive_reference = fs::read_to_string(repo_root.join("docs/archive-and-recovery.md"))
+        .expect("archive and recovery reference should exist");
+    assert!(archive_reference.contains("just macos-app-install"));
+    assert!(archive_reference.contains("just macos-app-launch"));
+    assert!(archive_reference.contains("just macos-app-service-install"));
+    assert!(archive_reference.contains("just macos-app-verify"));
+    assert!(archive_reference.contains("Library/Application Support/iCloudPD Optimizer/Service"));
 }
 
 #[test]
@@ -6065,6 +6073,8 @@ fn setup_and_install_docs_scope_platform_conversion_tools() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let justfile = fs::read_to_string(repo_root.join("Justfile")).expect("Justfile should exist");
     let readme = fs::read_to_string(repo_root.join("README.md")).expect("README should exist");
+    let archive_reference = fs::read_to_string(repo_root.join("docs/archive-and-recovery.md"))
+        .expect("archive and recovery reference should exist");
 
     assert!(justfile.contains("Darwin"));
     assert!(justfile.contains("require_tool sips"));
@@ -6073,14 +6083,20 @@ fn setup_and_install_docs_scope_platform_conversion_tools() {
     assert!(justfile.contains("Linux workflow convert uses exiftool"));
 
     assert!(
-        readme.contains("`doctor --json` is authoritative for platform-specific required tools")
+        archive_reference
+            .contains("`doctor --json` is authoritative for platform-specific required tools")
     );
-    assert!(readme.contains("macOS host-native `workflow convert` requirements"));
-    assert!(readme.contains("Linux source and OCI installs do not require `sips`"));
-    assert!(readme.contains("Linux-native `workflow convert` requirements"));
+    assert!(archive_reference.contains("macOS host-native `workflow convert` requirements"));
+    assert!(archive_reference.contains("Linux source and OCI installs do not require `sips`"));
+    assert!(archive_reference.contains("Linux-native `workflow convert` requirements"));
     assert!(!readme.contains("dcraw_emu"));
-    assert!(readme.contains("heif-enc"));
-    assert!(!readme.contains("You will also need these tools available on `PATH`:\n\n- `sips`"));
+    assert!(!readme.contains("`sips`"));
+    assert!(!archive_reference.contains("dcraw_emu"));
+    assert!(archive_reference.contains("heif-enc"));
+    assert!(
+        !archive_reference
+            .contains("You will also need these tools available on `PATH`:\n\n- `sips`")
+    );
 }
 
 #[test]
