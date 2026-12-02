@@ -308,6 +308,95 @@ pub fn repair_history_state_mismatch(manifest: &mut Manifest) -> Vec<String> {
     stale
 }
 
+const SOURCE_AGE_HOLD_TEXT: &str = "source-age proofs are inconsistent";
+
+/// Photos admitted under an older, shorter minimum NAS age carry a
+/// `source_age` proof below today's floor, so the resolver can never accept
+/// them and holds them forever. Lists the not-yet-resolved ones (waiting at
+/// `nas_verified`, or held for exactly that reason) that have no confirmed
+/// remote effect and no original-asset or delete proof.
+pub fn stale_source_age_candidates(manifest: &Manifest, floor_seconds: u64) -> Vec<String> {
+    manifest
+        .records()
+        .values()
+        .filter(|record| {
+            let waiting = match record.state {
+                State::NasVerified => true,
+                State::NeedsReview => record
+                    .failures
+                    .last()
+                    .is_some_and(|failure| failure.message.contains(SOURCE_AGE_HOLD_TEXT)),
+                _ => false,
+            };
+            waiting
+                && !has_confirmed_remote_effect(record)
+                && !["original_asset", "delete_eligibility", "delete_approval"]
+                    .iter()
+                    .any(|key| record.proofs.contains_key(*key))
+                && record.proofs.contains_key("nas")
+                && record
+                    .proofs
+                    .get("source_age")
+                    .and_then(|proof| proof.get("min_age_seconds"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|min_age| min_age < floor_seconds)
+        })
+        .map(|record| record.asset_id.clone())
+        .collect()
+}
+
+/// Replace a stale NAS/source-age proof pair with one freshly proven against
+/// the same NAS file. Refuses unless the freshly hashed file is byte-for-byte
+/// the file the old proof described (same path, size and sha256), so the
+/// photo can never be re-bound to different bytes. A held photo goes back to
+/// `nas_verified` to be resolved afresh. Nothing is deleted anywhere.
+pub fn refresh_source_age_proofs(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    fresh_nas: Value,
+    fresh_source_age: Value,
+) -> Result<(), ReresolveError> {
+    let record = manifest
+        .get(asset_id)
+        .map_err(|_| ReresolveError::UnknownAsset)?;
+    if !matches!(record.state, State::NasVerified | State::NeedsReview)
+        || has_confirmed_remote_effect(record)
+    {
+        return Err(ReresolveError::NotEligible);
+    }
+    let old = record
+        .proofs
+        .get("nas")
+        .ok_or(ReresolveError::NotEligible)?;
+    for field in ["sha256", "size_bytes", "canonical_path"] {
+        if old.get(field).is_none() || old.get(field) != fresh_nas.get(field) {
+            return Err(ReresolveError::SourceChanged);
+        }
+    }
+    if fresh_nas.get("canonical_path").and_then(Value::as_str) != record.raw_path.to_str() {
+        return Err(ReresolveError::SourceChanged);
+    }
+    let record = manifest
+        .records_mut_for_reresolve(asset_id)
+        .ok_or(ReresolveError::UnknownAsset)?;
+    archive_proofs(record, &["nas", "source_age"]);
+    record.proofs.insert("nas".to_string(), fresh_nas);
+    record
+        .proofs
+        .insert("source_age".to_string(), fresh_source_age);
+    if record.state == State::NeedsReview {
+        if !record.failures.is_empty() {
+            let failures = serde_json::to_value(&record.failures).unwrap_or(Value::Null);
+            record.proofs.insert("prior_failures".to_string(), failures);
+            record.failures.clear();
+        }
+        record.proofs.remove("single_asset_check_hold");
+        record.state = State::NasVerified;
+    }
+    record.updated_at = crate::manifest::current_timestamp();
+    Ok(())
+}
+
 const LIFECYCLE_MISMATCH_TEXT: &str = "state does not match the lifecycle proof chain";
 
 fn history_state_mismatch(record: &AssetRecord) -> bool {
@@ -693,6 +782,8 @@ pub enum ReresolveError {
     Ambiguous,
     UnknownAsset,
     NotEligible,
+    /// The NAS file no longer matches the proof it was admitted under.
+    SourceChanged,
 }
 
 /// icloudpd collision names: `IMG_1234.DNG` and `IMG_1234-18877997.DNG` share a stem.
@@ -1399,6 +1490,108 @@ mod tests {
         manifest.upsert(uploaded);
         assert!(readmit_incomplete_no_action(&mut manifest, "raw-uploaded", 1).is_err());
         assert_eq!(manifest.get("raw-uploaded").unwrap().state, State::NoAction);
+    }
+
+    #[test]
+    fn stale_source_age_proofs_refresh_only_for_the_same_nas_bytes() {
+        let floor = 30 * 86_400;
+        let old_nas = json!({
+            "canonical_path": "/n/a.DNG", "relative_path": "a.DNG", "size_bytes": 10,
+            "modified_unix_seconds": 100, "age_seconds": 86_400, "sha256": "ab".repeat(32)
+        });
+        let mut manifest = Manifest::new();
+        let make = |id: &str, state: State, min_age: u64| {
+            let mut record =
+                AssetRecord::new(id.to_string(), PathBuf::from(format!("/n/{id}.DNG")));
+            record.state = state;
+            record.updated_at = "1.000000000Z".to_string();
+            let mut nas = old_nas.clone();
+            nas["canonical_path"] = json!(format!("/n/{id}.DNG"));
+            record.proofs.insert("nas".to_string(), nas);
+            record.proofs.insert(
+                "source_age".to_string(),
+                json!({"source_captured_unix_seconds": 100, "verified_at_unix_seconds": 86_600, "min_age_seconds": min_age}),
+            );
+            record
+        };
+        manifest.upsert(make("raw-nas", State::NasVerified, 86_400));
+        let mut held = make("raw-held", State::NeedsReview, 86_400);
+        held.proofs
+            .insert("single_asset_check_hold".to_string(), json!({}));
+        held.failures.push(
+            serde_json::from_value(json!({
+                "stage": "original_asset_resolve",
+                "message": "original asset resolution source for raw-held is invalid: NAS and source-age proofs are inconsistent",
+                "recorded_at": "1.000000000Z"
+            }))
+            .unwrap(),
+        );
+        manifest.upsert(held);
+        manifest.upsert(make("raw-current", State::NasVerified, floor));
+        let mut uploaded = make("raw-uploaded", State::NasVerified, 86_400);
+        uploaded.proofs.insert("upload".to_string(), json!({}));
+        manifest.upsert(uploaded);
+        let mut other = make("raw-other", State::NeedsReview, 86_400);
+        other.failures.push(
+            serde_json::from_value(json!({
+                "stage": "heic_verify", "message": "visual check failed", "recorded_at": "1.000000000Z"
+            }))
+            .unwrap(),
+        );
+        manifest.upsert(other);
+
+        let mut found = stale_source_age_candidates(&manifest, floor);
+        found.sort();
+        assert_eq!(found, vec!["raw-held".to_string(), "raw-nas".to_string()]);
+
+        let fresh = |id: &str, sha: &str| {
+            json!({
+                "canonical_path": format!("/n/{id}.DNG"), "relative_path": "a.DNG", "size_bytes": 10,
+                "modified_unix_seconds": 100, "age_seconds": 40 * 86_400, "sha256": sha
+            })
+        };
+        let new_age = json!({"source_captured_unix_seconds": 100, "verified_at_unix_seconds": 9_000_000, "min_age_seconds": floor});
+        // Different bytes on the NAS: refused, nothing changes.
+        assert!(matches!(
+            refresh_source_age_proofs(
+                &mut manifest,
+                "raw-nas",
+                fresh("raw-nas", &"cd".repeat(32)),
+                new_age.clone()
+            ),
+            Err(ReresolveError::SourceChanged)
+        ));
+        assert_eq!(
+            manifest.get("raw-nas").unwrap().proofs["source_age"]["min_age_seconds"],
+            86_400
+        );
+        // Unchanged bytes: refreshed, held photo returns to nas_verified.
+        for id in ["raw-nas", "raw-held"] {
+            refresh_source_age_proofs(
+                &mut manifest,
+                id,
+                fresh(id, &"ab".repeat(32)),
+                new_age.clone(),
+            )
+            .unwrap();
+            let record = manifest.get(id).unwrap();
+            assert_eq!(record.state, State::NasVerified, "{id}");
+            assert_eq!(record.proofs["source_age"]["min_age_seconds"], floor);
+            assert!(record.proofs.contains_key("prior_source_age"));
+            assert!(record.failures.is_empty());
+            assert!(!record.proofs.contains_key("single_asset_check_hold"));
+        }
+        // Confirmed-effect photos are never touched.
+        assert!(matches!(
+            refresh_source_age_proofs(
+                &mut manifest,
+                "raw-uploaded",
+                fresh("raw-uploaded", &"ab".repeat(32)),
+                new_age
+            ),
+            Err(ReresolveError::NotEligible)
+        ));
+        assert!(stale_source_age_candidates(&manifest, floor).is_empty());
     }
 
     #[test]

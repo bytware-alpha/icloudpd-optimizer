@@ -1584,6 +1584,7 @@ pub fn run_monitor_once(
             );
         }
         run_stuck_sweep(config, &state_store, &mut manifest, started)?;
+        refresh_stale_source_proofs(config, &state_store, &mut manifest, started)?;
         // The zone index is only reusable for six hours. If it lapses while
         // the lifecycle has room, rescan it: without a fresh index no
         // untracked RAW is admitted and the lane runs dry.
@@ -6875,6 +6876,74 @@ fn collect_record_names(value: &serde_json::Value, out: &mut std::collections::B
 /// full re-resolve on a bounded backoff schedule, settle the ones proven gone
 /// from iCloud, and park the ones that stay stuck with an explicit reason.
 /// Edits manifest records only; it never deletes or uploads anything.
+/// Photos admitted under an older, shorter NAS minimum age hold a
+/// `source_age` proof below today's floor, which the resolver refuses
+/// forever. Re-prove each against the NAS file (read-only hash) and swap the
+/// proof pair in only when the bytes are exactly the ones first proven.
+fn refresh_stale_source_proofs(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    started_unix_seconds: u64,
+) -> Result<(), MonitorError> {
+    const MAX_REFRESH_PER_SCAN: usize = 16;
+    let mut candidates =
+        crate::reresolve::stale_source_age_candidates(manifest, MIN_RAW_AGE_SECONDS);
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let total = candidates.len();
+    candidates.truncate(MAX_REFRESH_PER_SCAN);
+    let (mut refreshed, mut refused) = (0_u64, 0_u64);
+    for asset_id in &candidates {
+        let Ok(raw_path) = manifest.get(asset_id).map(|record| record.raw_path.clone()) else {
+            continue;
+        };
+        let now = std::time::SystemTime::now();
+        let Ok(nas) = crate::proof::prove_nas_raw(
+            &config.nas_root,
+            &raw_path,
+            config.min_age_days.max(MIN_RAW_AGE_DAYS),
+            now,
+        ) else {
+            refused = refused.saturating_add(1);
+            continue;
+        };
+        let source_age = SourceAgeProof {
+            source_captured_unix_seconds: nas.modified_unix_seconds,
+            verified_at_unix_seconds: current_unix_seconds(),
+            min_age_seconds: config
+                .min_age_days
+                .max(MIN_RAW_AGE_DAYS)
+                .saturating_mul(24 * 60 * 60),
+        };
+        let (Ok(nas), Ok(source_age)) = (
+            serde_json::to_value(&nas),
+            serde_json::to_value(&source_age),
+        ) else {
+            continue;
+        };
+        match crate::reresolve::refresh_source_age_proofs(manifest, asset_id, nas, source_age) {
+            Ok(()) => refreshed = refreshed.saturating_add(1),
+            Err(_) => refused = refused.saturating_add(1),
+        }
+    }
+    if refreshed > 0 {
+        checkpoint_manifest_state(state_store, manifest)?;
+    }
+    log_monitor_event(
+        "source_age_proofs_refreshed",
+        started_unix_seconds,
+        json!({
+            "refreshed": refreshed,
+            "refused": refused,
+            "candidates_total": total,
+            "attempted": candidates.len(),
+        }),
+    );
+    Ok(())
+}
+
 fn run_stuck_sweep(
     config: &MonitorConfig,
     state_store: &AssetStateStore,
