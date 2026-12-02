@@ -27,6 +27,7 @@ pub mod smb_noreplace;
 pub mod state_store;
 pub mod stats;
 mod strict_json;
+pub mod stuck_sweeper;
 pub mod upload;
 pub mod workflow;
 

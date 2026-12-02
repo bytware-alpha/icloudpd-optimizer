@@ -45,6 +45,57 @@ pub const RECHECK_PROOF: &str = "recheck_attempt";
 /// Proof that a complete fresh verification cleared prior failure_history.
 pub const FAILURES_CLEARED_BY_RECHECK_PROOF: &str = "failures_cleared_by_recheck";
 
+/// Proof written by the stuck sweeper when it parks a photo with an explicit
+/// reason. A photo carrying it is never re-admitted into the pipeline.
+pub const STUCK_TERMINAL_PROOF: &str = "stuck_terminal";
+
+/// Lifecycle proofs from an earlier convert/verify pass. A photo that is sent
+/// back to resolution starts that pass over, so these are archived under
+/// `prior_<name>` instead of being left to contradict the new state.
+pub const ARCHIVED_ON_RESTART_PROOFS: [&str; 3] = ["conversion", "conversion_performance", "heic"];
+
+/// Proofs that an upload, readback, mirror or delete really happened (or may
+/// have). A photo holding one must never be converted and uploaded again.
+const CONFIRMED_REMOTE_EFFECT_PROOFS: [&str; 7] = [
+    "upload",
+    "remote_readback",
+    "icloudpd_local_mirror",
+    "uploaded_heic_delete",
+    "delete_eligibility",
+    "delete_approval",
+    "delete",
+];
+
+/// Remote effect that is recorded as uncertain, not confirmed.
+const UNKNOWN_REMOTE_EFFECT_PROOFS: [&str; 3] = [
+    "operation_hold",
+    "upload_effect_unknown",
+    "shared_move_effect_unknown",
+];
+
+/// True when the record proves an upload/readback/mirror/delete step ran.
+pub fn has_confirmed_remote_effect(record: &AssetRecord) -> bool {
+    CONFIRMED_REMOTE_EFFECT_PROOFS
+        .iter()
+        .any(|key| record.proofs.contains_key(*key))
+}
+
+/// True when the record carries an uncertain remote upload/move marker.
+pub fn has_unknown_remote_effect(record: &AssetRecord) -> bool {
+    UNKNOWN_REMOTE_EFFECT_PROOFS
+        .iter()
+        .any(|key| record.proofs.contains_key(*key))
+}
+
+/// Move the named lifecycle proofs to `prior_<name>` (kept, never deleted).
+pub fn archive_proofs(record: &mut AssetRecord, names: &[&str]) {
+    for name in names {
+        if let Some(value) = record.proofs.remove(*name) {
+            record.proofs.insert(format!("prior_{name}"), value);
+        }
+    }
+}
+
 /// Why a stored NoAction record may be re-admitted. Absence means the
 /// current evidence is not a known incomplete case (do not auto-re-admit).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,6 +240,10 @@ pub fn readmit_incomplete_no_action(
     record.proofs.remove("original_asset");
     record.proofs.remove("delete_eligibility");
     record.proofs.remove("delete_approval");
+    // The conversion/verification proofs describe an earlier pass. Left on a
+    // NasVerified record they contradict its state, and the resolver then
+    // holds the photo ("state does not match the lifecycle proof chain").
+    archive_proofs(record, &ARCHIVED_ON_RESTART_PROOFS);
     record.proofs.insert(
         RERESOLVE_ADMISSION_PROOF.to_string(),
         json!({
@@ -220,6 +275,59 @@ pub fn repair_stale_readmit_resolution(manifest: &mut Manifest) -> Vec<String> {
         }
     }
     stale
+}
+
+/// Readmitted photos from earlier builds kept their old conversion proofs, so
+/// the lifecycle history says "converted" while the state says `nas_verified`
+/// (or the photo was then held for review for exactly that mismatch). Archive
+/// those proofs and put the photo back to `nas_verified` so it is converted
+/// afresh. Refuses any record with a confirmed upload/mirror/delete step.
+pub fn repair_history_state_mismatch(manifest: &mut Manifest) -> Vec<String> {
+    let stale: Vec<String> = manifest
+        .records()
+        .values()
+        .filter(|record| history_state_mismatch(record))
+        .map(|record| record.asset_id.clone())
+        .collect();
+    for asset_id in &stale {
+        let Some(record) = manifest.records_mut_for_reresolve(asset_id) else {
+            continue;
+        };
+        archive_proofs(record, &ARCHIVED_ON_RESTART_PROOFS);
+        if record.state == State::NeedsReview {
+            if !record.failures.is_empty() {
+                let failures = serde_json::to_value(&record.failures).unwrap_or(Value::Null);
+                record.proofs.insert("prior_failures".to_string(), failures);
+                record.failures.clear();
+            }
+            record.proofs.remove("single_asset_check_hold");
+            record.state = State::NasVerified;
+        }
+        record.updated_at = crate::manifest::current_timestamp();
+    }
+    stale
+}
+
+const LIFECYCLE_MISMATCH_TEXT: &str = "state does not match the lifecycle proof chain";
+
+fn history_state_mismatch(record: &AssetRecord) -> bool {
+    if !record.proofs.contains_key(RERESOLVE_ADMISSION_PROOF)
+        || has_confirmed_remote_effect(record)
+        || record.proofs.contains_key("original_asset")
+        || !ARCHIVED_ON_RESTART_PROOFS
+            .iter()
+            .any(|key| record.proofs.contains_key(*key))
+    {
+        return false;
+    }
+    match record.state {
+        State::NasVerified => true,
+        State::NeedsReview => record
+            .failures
+            .last()
+            .is_some_and(|failure| failure.message.contains(LIFECYCLE_MISMATCH_TEXT)),
+        _ => false,
+    }
 }
 
 fn stale_readmit_resolution(record: &AssetRecord) -> bool {
@@ -717,6 +825,8 @@ pub struct LeftInIcloudStats {
     pub by_state: BTreeMap<String, u64>,
     pub no_action_incomplete: u64,
     pub no_action_raw_gone: u64,
+    /// NoAction rows parked by the stuck sweeper with an explicit reason.
+    pub kept_with_reason: u64,
     /// Non-deleted assets minus NoAction rows proven raw_gone.
     pub raws_still_in_icloud: u64,
     pub needs_review: u64,
@@ -737,6 +847,9 @@ pub fn left_in_icloud_stats(manifest: &Manifest) -> LeftInIcloudStats {
         match record.state {
             State::NoAction if record.proofs.contains_key(RAW_GONE_PROOF) => {
                 stats.no_action_raw_gone = stats.no_action_raw_gone.saturating_add(1);
+            }
+            State::NoAction if record.proofs.contains_key(STUCK_TERMINAL_PROOF) => {
+                stats.kept_with_reason = stats.kept_with_reason.saturating_add(1);
             }
             State::NoAction => {
                 stats.no_action_incomplete = stats.no_action_incomplete.saturating_add(1);
@@ -772,7 +885,10 @@ pub const MAX_READMIT_PER_SCAN: usize = 32;
 
 /// Why a NoAction row may enter the convert/upload/delete path.
 pub fn admission_reason(record: &AssetRecord) -> Option<IncompleteNoActionReason> {
-    if record.proofs.contains_key(RAW_GONE_PROOF) {
+    if record.proofs.contains_key(RAW_GONE_PROOF)
+        || record.proofs.contains_key(STUCK_TERMINAL_PROOF)
+        || has_confirmed_remote_effect(record)
+    {
         return None;
     }
     if record.proofs.contains_key(RAW_PRESENT_PROOF) {
@@ -1041,7 +1157,7 @@ pub fn select_readmit_batch(manifest: &Manifest, capacity: usize, free_bytes: u6
         }
         if record.state == State::NoAction
             && record.proofs.contains_key(RAW_PRESENT_PROOF)
-            && !record.proofs.contains_key(RAW_GONE_PROOF)
+            && admission_reason(record).is_some()
             && !recheck_attempts_exhausted(record)
         {
             selected.push(asset_id.as_str());
@@ -1257,6 +1373,127 @@ mod tests {
             );
         }
         assert!(repair_stale_readmit_resolution(&mut manifest).is_empty());
+    }
+
+    #[test]
+    fn readmit_archives_old_conversion_proofs_and_refuses_confirmed_uploads() {
+        let mut manifest = Manifest::new();
+        let mut record = no_action_record("no_date_candidate", 0, 0);
+        record
+            .proofs
+            .insert("conversion".to_string(), json!({"c": 1}));
+        record
+            .proofs
+            .insert("conversion_performance".to_string(), json!({"p": 1}));
+        manifest.upsert(record);
+        readmit_incomplete_no_action(&mut manifest, "raw-test", 1).unwrap();
+        let record = manifest.get("raw-test").unwrap();
+        assert_eq!(record.state, State::NasVerified);
+        assert!(!record.proofs.contains_key("conversion"));
+        assert!(!record.proofs.contains_key("conversion_performance"));
+        assert_eq!(record.proofs["prior_conversion"]["c"], 1);
+
+        let mut uploaded = no_action_record("no_date_candidate", 0, 0);
+        uploaded.asset_id = "raw-uploaded".to_string();
+        uploaded.proofs.insert("upload".to_string(), json!({}));
+        manifest.upsert(uploaded);
+        assert!(readmit_incomplete_no_action(&mut manifest, "raw-uploaded", 1).is_err());
+        assert_eq!(manifest.get("raw-uploaded").unwrap().state, State::NoAction);
+    }
+
+    #[test]
+    fn history_state_mismatch_repair_fixes_held_and_stale_readmits_only() {
+        let mut manifest = Manifest::new();
+        let readmitted = |id: &str, state: State| {
+            let mut record =
+                AssetRecord::new(id.to_string(), PathBuf::from(format!("/n/{id}.DNG")));
+            record.state = state;
+            record.updated_at = "1.000000000Z".to_string();
+            record.proofs.insert(
+                RERESOLVE_ADMISSION_PROOF.to_string(),
+                json!({"schema_version": 1}),
+            );
+            record
+                .proofs
+                .insert("conversion".to_string(), json!({"c": 1}));
+            record
+                .proofs
+                .insert("conversion_performance".to_string(), json!({"p": 1}));
+            record
+        };
+        manifest.upsert(readmitted("raw-nas", State::NasVerified));
+        let mut held = readmitted("raw-held", State::NeedsReview);
+        held.proofs
+            .insert("single_asset_check_hold".to_string(), json!({}));
+        held.failures.push(
+            serde_json::from_value(json!({
+                "stage": "original_asset_resolve",
+                "message": "original asset resolution source for raw-held is invalid: state does not match the lifecycle proof chain",
+                "recorded_at": "1.000000000Z"
+            }))
+            .unwrap(),
+        );
+        manifest.upsert(held);
+        let mut other_failure = readmitted("raw-other", State::NeedsReview);
+        other_failure.failures.push(
+            serde_json::from_value(json!({
+                "stage": "heic_verify",
+                "message": "visual check failed",
+                "recorded_at": "1.000000000Z"
+            }))
+            .unwrap(),
+        );
+        manifest.upsert(other_failure);
+        let mut uploaded = readmitted("raw-uploaded", State::NasVerified);
+        uploaded.proofs.insert("upload".to_string(), json!({}));
+        manifest.upsert(uploaded);
+
+        let mut repaired = repair_history_state_mismatch(&mut manifest);
+        repaired.sort();
+        assert_eq!(
+            repaired,
+            vec!["raw-held".to_string(), "raw-nas".to_string()]
+        );
+        for id in ["raw-held", "raw-nas"] {
+            let fixed = manifest.get(id).unwrap();
+            assert_eq!(fixed.state, State::NasVerified, "{id}");
+            assert!(!fixed.proofs.contains_key("conversion"), "{id}");
+            assert!(fixed.proofs.contains_key("prior_conversion"), "{id}");
+            assert!(
+                !fixed.proofs.contains_key("single_asset_check_hold"),
+                "{id}"
+            );
+            assert!(fixed.failures.is_empty(), "{id}");
+        }
+        assert!(
+            manifest
+                .get("raw-held")
+                .unwrap()
+                .proofs
+                .contains_key("prior_failures")
+        );
+        assert_eq!(manifest.get("raw-other").unwrap().state, State::NeedsReview);
+        assert!(
+            manifest
+                .get("raw-uploaded")
+                .unwrap()
+                .proofs
+                .contains_key("conversion")
+        );
+        assert!(repair_history_state_mismatch(&mut manifest).is_empty());
+    }
+
+    #[test]
+    fn stuck_terminal_photos_are_counted_as_kept_not_incomplete() {
+        let mut manifest = Manifest::new();
+        let mut kept = no_action_record("coexistence", 10, 1);
+        kept.proofs
+            .insert(STUCK_TERMINAL_PROOF.to_string(), json!({"reason": "x"}));
+        manifest.upsert(kept);
+        let stats = left_in_icloud_stats(&manifest);
+        assert_eq!(stats.kept_with_reason, 1);
+        assert_eq!(stats.no_action_incomplete, 0);
+        assert_eq!(stats.raws_still_in_icloud, 1);
     }
 
     #[test]

@@ -1574,6 +1574,16 @@ pub fn run_monitor_once(
                 json!({"repaired": repaired.len(), "asset_ids": repaired}),
             );
         }
+        let mismatched = crate::reresolve::repair_history_state_mismatch(&mut manifest);
+        if !mismatched.is_empty() {
+            checkpoint_manifest_state(&state_store, &manifest)?;
+            log_monitor_event(
+                "history_state_mismatch_repaired",
+                started,
+                json!({"repaired": mismatched.len(), "asset_ids": mismatched}),
+            );
+        }
+        run_stuck_sweep(config, &state_store, &mut manifest, started)?;
         ensure_no_action_fingerprint_classification(
             config,
             &state_store,
@@ -1871,6 +1881,7 @@ pub fn run_monitor_once(
             "left_in_icloud_by_state": summary.left_in_icloud_by_state,
             "left_in_icloud_no_action_incomplete": summary.left_in_icloud_no_action_incomplete,
             "left_in_icloud_no_action_raw_gone": summary.left_in_icloud_no_action_raw_gone,
+            "left_in_icloud_kept_with_reason": leftover.kept_with_reason,
         }),
     );
 
@@ -4684,9 +4695,6 @@ pub(crate) fn run_rolling_asset_remote_readback_with<
                     "mode": "rolling_asset_queue",
                 }),
             );
-            if committed {
-                crate::conflict_backoff::note_outcome(false);
-            }
             Ok(if committed {
                 RollingAssetStepOutcome::completed()
             } else {
@@ -5665,7 +5673,10 @@ where
             append_upload_timing_fields(&mut fields, timings.as_ref());
             log_monitor_event("upload_finished", scan_started, fields);
             if uploaded {
-                crate::conflict_backoff::note_outcome(false);
+                crate::conflict_backoff::note_outcome(
+                    crate::conflict_backoff::Stage::Upload,
+                    false,
+                );
             }
             Ok(if uploaded {
                 RollingAssetStepOutcome::completed()
@@ -6852,6 +6863,54 @@ fn collect_record_names(value: &serde_json::Value, out: &mut std::collections::B
         }
         _ => {}
     }
+}
+
+/// Sweep photos that have not moved for hours: send them back for a fresh
+/// full re-resolve on a bounded backoff schedule, settle the ones proven gone
+/// from iCloud, and park the ones that stay stuck with an explicit reason.
+/// Edits manifest records only; it never deletes or uploads anything.
+fn run_stuck_sweep(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    started_unix_seconds: u64,
+) -> Result<(), MonitorError> {
+    let index = load_fresh_zone_fingerprint_index(config);
+    let summary = crate::stuck_sweeper::sweep_manifest(
+        manifest,
+        index.as_ref(),
+        started_unix_seconds,
+        crate::stuck_sweeper::MAX_SWEEPS_PER_SCAN,
+    );
+    if !summary.changed() {
+        return Ok(());
+    }
+    checkpoint_manifest_state(state_store, manifest)?;
+    let mut reasons: BTreeMap<&str, u64> = BTreeMap::new();
+    for (_, reason) in &summary.terminal {
+        *reasons.entry(reason.as_str()).or_default() += 1;
+    }
+    log_monitor_event(
+        "stuck_sweep",
+        started_unix_seconds,
+        json!({
+            "raw_gone": summary.raw_gone.len(),
+            "rechecked": summary.rechecked.len(),
+            "counted": summary.counted.len(),
+            "parked_with_reason": summary.terminal.len(),
+            "parked_reasons": reasons,
+            "rechecked_asset_ids": summary.rechecked.iter().take(20).collect::<Vec<_>>(),
+            "fresh_index": index.is_some(),
+        }),
+    );
+    for (asset_id, reason) in &summary.terminal {
+        log_monitor_event(
+            "stuck_photo_parked",
+            started_unix_seconds,
+            json!({"asset_id": asset_id, "reason": reason, "raw_kept_in_icloud": true}),
+        );
+    }
+    Ok(())
 }
 
 fn leftover_fingerprint_index_path(config: &MonitorConfig) -> PathBuf {
@@ -8894,7 +8953,7 @@ where
     summary.bytes_saved = summary.bytes_saved.saturating_add(bytes_saved);
     if config.conflict_backoff {
         if recorded > 0 {
-            crate::conflict_backoff::note_outcome(false);
+            crate::conflict_backoff::note_outcome(crate::conflict_backoff::Stage::Delete, false);
         }
         if attempted_deletes > recorded
             && summary
@@ -8902,7 +8961,7 @@ where
                 .as_deref()
                 .is_some_and(crate::conflict_backoff::is_conflict_text)
         {
-            crate::conflict_backoff::note_outcome(true);
+            crate::conflict_backoff::note_outcome(crate::conflict_backoff::Stage::Delete, true);
         }
     }
     let total_wall_time_millis = total_started.elapsed().as_millis() as u64;

@@ -164,36 +164,74 @@ fn random_unit() -> f64 {
     (u64::from_le_bytes(word) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-static WINDOW: OnceLock<Mutex<ConflictWindow>> = OnceLock::new();
-
-fn window() -> &'static Mutex<ConflictWindow> {
-    WINDOW.get_or_init(|| Mutex::new(ConflictWindow::new()))
+/// The two CloudKit write stages that can conflict. Each has its own window,
+/// so a high upload conflict rate is never diluted by delete (or other)
+/// successes, and the lane reacts to whichever stage is hotter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    Upload,
+    Delete,
 }
 
-/// Record one CloudKit outcome for this lane's process.
-pub fn note_outcome(conflict: bool) {
-    if let Ok(mut window) = window().lock() {
-        window.record(now_millis(), conflict);
+#[derive(Debug, Default)]
+struct StageWindows {
+    upload: ConflictWindow,
+    delete: ConflictWindow,
+}
+
+impl StageWindows {
+    fn window_mut(&mut self, stage: Stage) -> &mut ConflictWindow {
+        match stage {
+            Stage::Upload => &mut self.upload,
+            Stage::Delete => &mut self.delete,
+        }
+    }
+
+    /// Worst level across stages, with that stage's (conflicts, samples).
+    fn worst(&mut self, now: u64) -> (ConflictLevel, usize, usize) {
+        let upload = (self.upload.level(now), self.upload.counts(now));
+        let delete = (self.delete.level(now), self.delete.counts(now));
+        let rank = |level: ConflictLevel| match level {
+            ConflictLevel::Cool => 0,
+            ConflictLevel::Hot => 1,
+            ConflictLevel::Severe => 2,
+        };
+        let pick = if rank(delete.0) > rank(upload.0) {
+            delete
+        } else {
+            upload
+        };
+        (pick.0, pick.1.0, pick.1.1)
     }
 }
 
-/// Record an error message; only conflicts are counted (other failures say
-/// nothing about write contention).
+static WINDOWS: OnceLock<Mutex<StageWindows>> = OnceLock::new();
+
+fn windows() -> &'static Mutex<StageWindows> {
+    WINDOWS.get_or_init(|| Mutex::new(StageWindows::default()))
+}
+
+/// Record one CloudKit upload or delete attempt outcome for this process.
+/// Only attempts of the two write stages are samples: readback commits and
+/// other follow-up steps are not, so they cannot dilute the rate.
+pub fn note_outcome(stage: Stage, conflict: bool) {
+    if let Ok(mut windows) = windows().lock() {
+        windows.window_mut(stage).record(now_millis(), conflict);
+    }
+}
+
+/// Record an upload-path error message; only conflicts are counted (other
+/// failures say nothing about write contention).
 pub fn note_error_text(message: &str) {
     if is_conflict_text(message) {
-        note_outcome(true);
+        note_outcome(Stage::Upload, true);
     }
 }
 
-/// Current (level, conflicts, samples).
+/// Worst stage's (level, conflicts, samples).
 pub fn snapshot() -> (ConflictLevel, usize, usize) {
-    match window().lock() {
-        Ok(mut window) => {
-            let now = now_millis();
-            let level = window.level(now);
-            let (conflicts, total) = window.counts(now);
-            (level, conflicts, total)
-        }
+    match windows().lock() {
+        Ok(mut windows) => windows.worst(now_millis()),
         Err(_) => (ConflictLevel::Cool, 0, 0),
     }
 }
@@ -291,6 +329,42 @@ mod tests {
         assert!(jitter_delay(ConflictLevel::Hot, 1.0) < Duration::from_millis(2_500));
         assert!(jitter_delay(ConflictLevel::Severe, 0.0) >= Duration::from_millis(2_000));
         assert!(jitter_delay(ConflictLevel::Severe, 0.99) < Duration::from_millis(6_000));
+    }
+
+    #[test]
+    fn upload_conflicts_are_not_diluted_by_other_stage_successes() {
+        // 45% of upload attempts conflict while deletes keep succeeding: the
+        // upload window alone decides, so the lane goes hot.
+        let mut windows = StageWindows::default();
+        let mut t = 0;
+        for i in 0..40 {
+            windows.window_mut(Stage::Upload).record(t, i % 20 < 9); // 18/40
+            t += 1_000;
+        }
+        for _ in 0..60 {
+            windows.window_mut(Stage::Delete).record(t, false);
+            t += 1_000;
+        }
+        let (level, conflicts, samples) = windows.worst(t);
+        assert_eq!(level, ConflictLevel::Hot);
+        assert_eq!((conflicts, samples), (18, 40));
+    }
+
+    #[test]
+    fn hotter_stage_wins_and_cool_needs_both_cool() {
+        let mut windows = StageWindows::default();
+        let mut t = 0;
+        for _ in 0..20 {
+            windows.window_mut(Stage::Delete).record(t, true);
+            t += 1_000;
+        }
+        for _ in 0..20 {
+            windows.window_mut(Stage::Upload).record(t, false);
+            t += 1_000;
+        }
+        assert_eq!(windows.worst(t).0, ConflictLevel::Severe);
+        let later = t + WINDOW_MILLIS + 30_000;
+        assert_eq!(windows.worst(later).0, ConflictLevel::Cool);
     }
 
     #[test]

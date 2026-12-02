@@ -28,7 +28,7 @@ Next(c) == CASE c = {}                                   -> "raw"
              [] c = {"raw","heic","readback","mirror"}   -> "zone"
              [] OTHER                                    -> "age"
 
-Phases == {"pipeline", "ready", "inflight", "held", "deleted", "flagged", "settled", "noaction"}
+Phases == {"pipeline", "ready", "inflight", "held", "deleted", "flagged", "settled", "noaction", "parked"}
 
 VARIABLES
   st,          \* per-asset phase (persisted)
@@ -266,7 +266,34 @@ RecheckHeld(a) ==
   /\ retries' = [retries EXCEPT ![a] = @ + 1]
   /\ UNCHANGED <<icloud, heicLive, mirror, nasRaw, batch, sent, backoff, counted, wrongSubmit, atDelete, crashes>>
 
-Done == /\ \A a \in Assets : st[a] \in {"deleted", "flagged", "settled", "noaction"}
+\* A photo whose uploaded HEIC vanished after readback can never pass its
+\* "mirror" check: it would sit in the pipeline forever. The stuck sweeper
+\* notices (no transition for hours) and sends it to review instead of
+\* leaving it. It never deletes.
+Stalled(a) ==
+  /\ st[a] = "pipeline"
+  /\ chk[a] # Checks
+  /\ Next(chk[a]) = "mirror"
+  /\ mirror[a] = 0
+  /\ ~heicLive[a]
+Sweep(a) ==
+  /\ Stalled(a)
+  /\ st' = [st EXCEPT ![a] = "flagged"]
+  /\ UNCHANGED <<chk, icloud, heicLive, mirror, nasRaw, batch, sent, backoff, retries, counted, wrongSubmit, atDelete, crashes>>
+
+\* Repeated failures escalate to an explicit terminal state with a reason
+\* (the stuck_terminal proof): the RAW stays in iCloud, nothing is deleted,
+\* and the photo is never re-admitted. A flagged photo is never silently
+\* parked: it is re-checked until the retry budget is spent, then parked.
+Park(a) ==
+  /\ st[a] = "flagged"
+  /\ retries[a] >= MaxRetry
+  /\ st' = [st EXCEPT ![a] = "parked"]
+  /\ UNCHANGED <<chk, icloud, heicLive, mirror, nasRaw, batch, sent, backoff, retries, counted, wrongSubmit, atDelete, crashes>>
+
+TerminalPhases == {"deleted", "settled", "noaction", "parked"}
+
+Done == /\ \A a \in Assets : st[a] \in TerminalPhases
         /\ UNCHANGED vars
 
 NextStep ==
@@ -274,6 +301,7 @@ NextStep ==
                        \/ Reconcile(a) \/ ReconcileLookupFails(a)
                        \/ MirrorVanishes(a) \/ HeicVanishes(a)
                        \/ ReAdmit(a) \/ EmptyScan(a) \/ MarkRawGone(a) \/ RecheckHeld(a)
+                       \/ Sweep(a) \/ Park(a)
   \/ \E l \in Lanes : Resolve(l)
   \/ \E l \in Lanes : \E S \in SUBSET Assets : Coalesce(l, S)
   \/ \E l \in Lanes : \E E \in SUBSET Assets : Send(l, E)
@@ -287,7 +315,8 @@ NextStep ==
 \* for safety, only for liveness (strong fairness on a successful readback).
 Fairness ==
   /\ \A a \in Assets : WF_vars(CheckPass(a)) /\ WF_vars(TargetedPull(a)) /\ SF_vars(Reconcile(a))
-                      /\ WF_vars(ReAdmit(a))
+                      /\ WF_vars(ReAdmit(a)) /\ WF_vars(RecheckHeld(a))
+                      /\ WF_vars(Sweep(a)) /\ WF_vars(Park(a))
   /\ \A l \in Lanes : WF_vars(EndBackoff(l)) /\ WF_vars(Resolve(l))
                       /\ WF_vars(\E S \in SUBSET Assets : Coalesce(l, S))
                       /\ WF_vars(\E E \in SUBSET Assets : Send(l, E))
@@ -331,4 +360,17 @@ BadDoesNotBlock == \A a \in Assets \ Bad :
   (st[a] = "pipeline" /\ chk[a] = {}) ~> (chk[a] # {} \/ st[a] # "pipeline")
 \* And a deleted-in-iCloud original is eventually recorded and counted.
 DeletesRecorded == \A a \in Assets : (icloud[a] = "deleted") ~> (st[a] \in {"deleted", "flagged", "settled"})
+
+\* Environment faults are not unfair forever: the NAS mirror copy is not
+\* removed again and again for ever (crashes and a vanished HEIC are already
+\* bounded). Without this assumption an adversary that deletes the mirror
+\* after every write starves the photo; the sweeper bounds that case in
+\* practice with its schedule and the parked reason.
+MirrorFaultsStop == <>[][~(\E a \in Assets : MirrorVanishes(a))]_vars
+
+\* Nothing stays stuck: every photo ends up permanently in a terminal phase
+\* (deleted, settled raw-gone, no-action, or parked with a reason). A hold,
+\* a flag or a stalled pipeline photo is always re-checked or swept on the
+\* way, never left non-terminal forever. (Bad photos end up parked.)
+NothingStaysStuck == MirrorFaultsStop => \A a \in Assets : <>[](st[a] \in TerminalPhases)
 =============================================================================
