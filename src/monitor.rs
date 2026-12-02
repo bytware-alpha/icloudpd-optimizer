@@ -1549,6 +1549,13 @@ pub fn run_monitor_once(
     );
     let mut readmitted = 0_u64;
     if config.full_lifecycle {
+        ensure_no_action_fingerprint_classification(
+            config,
+            &state_store,
+            &mut manifest,
+            &mut summary,
+            started,
+        )?;
         let pending = pending_lifecycle_count_for_config(&manifest, config);
         let capacity = config.max_lifecycle_per_scan.saturating_sub(pending);
         let free_bytes = available_bytes_at(Path::new("/")).unwrap_or(0);
@@ -6506,6 +6513,161 @@ fn resolve_original_assets(
     )
 }
 
+fn leftover_fingerprint_index_path(config: &MonitorConfig) -> PathBuf {
+    crate::reresolve::fingerprint_index_path(&config.manifest_path)
+}
+
+fn load_fresh_zone_fingerprint_index(
+    config: &MonitorConfig,
+) -> Option<crate::reresolve::ZoneFingerprintIndex> {
+    crate::reresolve::load_fresh_fingerprint_index(
+        &leftover_fingerprint_index_path(config),
+        current_unix_seconds(),
+    )
+}
+
+fn persist_zone_fingerprint_index(
+    config: &MonitorConfig,
+    index: &crate::reresolve::ZoneFingerprintIndex,
+    started_unix_seconds: u64,
+) {
+    if let Err(error) = crate::reresolve::save_fingerprint_index(
+        &leftover_fingerprint_index_path(config),
+        index,
+        current_unix_seconds(),
+    ) {
+        log_monitor_event(
+            "zone_fingerprint_index_persist_failed",
+            started_unix_seconds,
+            json!({ "error": error }),
+        );
+    }
+}
+
+fn classify_leftover_no_action(
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    index: &crate::reresolve::ZoneFingerprintIndex,
+    started_unix_seconds: u64,
+) -> Result<crate::reresolve::ClassifyNoActionStats, MonitorError> {
+    let stats =
+        crate::reresolve::classify_no_action_against_index(manifest, index, current_unix_seconds());
+    if stats.changed() {
+        checkpoint_manifest_state(state_store, manifest)?;
+    }
+    log_monitor_event(
+        "no_action_fingerprint_classified",
+        started_unix_seconds,
+        json!({
+            "considered": stats.considered,
+            "raw_gone": stats.raw_gone,
+            "raw_present": stats.raw_present,
+            "ambiguous": stats.ambiguous,
+            "skipped": stats.skipped,
+            "index_complete": index.complete,
+            "records_scanned": index.records_scanned,
+        }),
+    );
+    Ok(stats)
+}
+
+fn ensure_no_action_fingerprint_classification(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    summary: &mut MonitorScanSummary,
+    started_unix_seconds: u64,
+) -> Result<(), MonitorError> {
+    if let Some(index) = load_fresh_zone_fingerprint_index(config) {
+        log_monitor_event(
+            "zone_fingerprint_index_reused",
+            started_unix_seconds,
+            json!({
+                "records_scanned": index.records_scanned,
+                "complete": index.complete,
+            }),
+        );
+        classify_leftover_no_action(state_store, manifest, &index, started_unix_seconds)?;
+        return Ok(());
+    }
+    if !crate::reresolve::leftover_no_action_unclassified(manifest) {
+        return Ok(());
+    }
+    if rolling_network_paused() {
+        log_monitor_event(
+            "zone_fingerprint_scan_deferred",
+            started_unix_seconds,
+            json!({ "reason": "network_paused" }),
+        );
+        return Ok(());
+    }
+    let session = load_lane_cloudkit_session(config)?;
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    let leftover = manifest
+        .records()
+        .values()
+        .filter(|record| crate::reresolve::no_action_needs_classification(record))
+        .count();
+    log_monitor_event(
+        "zone_fingerprint_scan_started",
+        started_unix_seconds,
+        json!({
+            "targets": leftover,
+            "start_rank": 0,
+            "page_size": config.cloudkit_page_size,
+            "max_pages": config.cloudkit_max_pages,
+            "reason": "leftover_no_action_classification",
+        }),
+    );
+    let started = current_unix_seconds();
+    let scan = match client.scan_zone_fingerprints(
+        &session,
+        config.cloudkit_page_size,
+        config.cloudkit_max_pages,
+    ) {
+        Ok(scan) => scan,
+        Err(error) => {
+            let message = error.to_string();
+            record_monitor_failure(summary, message.clone());
+            log_monitor_event(
+                "zone_fingerprint_scan_finished",
+                started_unix_seconds,
+                json!({
+                    "ok": false,
+                    "error": message,
+                    "elapsed_seconds": current_unix_seconds().saturating_sub(started),
+                }),
+            );
+            return Ok(());
+        }
+    };
+    log_monitor_event(
+        "zone_fingerprint_scan_finished",
+        started_unix_seconds,
+        json!({
+            "ok": true,
+            "complete": scan.complete,
+            "zone_busy": scan.zone_busy,
+            "records_scanned": scan.records_scanned,
+            "pages_read": scan.pages_read,
+            "resources": scan.resources.len(),
+            "elapsed_seconds": current_unix_seconds().saturating_sub(started),
+        }),
+    );
+    if !scan.complete {
+        return Ok(());
+    }
+    let index = crate::reresolve::ZoneFingerprintIndex::from_scanned(
+        scan.complete,
+        scan.records_scanned,
+        scan.into_index_resources(),
+    );
+    persist_zone_fingerprint_index(config, &index, started_unix_seconds);
+    classify_leftover_no_action(state_store, manifest, &index, started_unix_seconds)?;
+    Ok(())
+}
+
 fn apply_zone_fingerprint_reresolve(
     config: &MonitorConfig,
     state_store: &AssetStateStore,
@@ -6520,7 +6682,36 @@ fn apply_zone_fingerprint_reresolve(
     }
     let targets: Vec<CloudKitOriginalAssetResolveTarget> =
         target_batches.iter().flatten().cloned().collect();
-    if targets.is_empty() {
+    let leftover = crate::reresolve::leftover_no_action_unclassified(manifest);
+    if targets.is_empty() && !leftover {
+        if let Some(index) = load_fresh_zone_fingerprint_index(config) {
+            classify_leftover_no_action(
+                state_store,
+                manifest,
+                &index,
+                summary.started_unix_seconds,
+            )?;
+        }
+        return Ok(());
+    }
+    if let Some(existing) = load_fresh_zone_fingerprint_index(config) {
+        log_monitor_event(
+            "zone_fingerprint_index_reused",
+            summary.started_unix_seconds,
+            json!({
+                "records_scanned": existing.records_scanned,
+                "complete": existing.complete,
+                "targets": targets.len(),
+            }),
+        );
+        classify_leftover_no_action(
+            state_store,
+            manifest,
+            &existing,
+            summary.started_unix_seconds,
+        )?;
+        // No download URLs on a reused index, so skip hash-confirm here.
+        // Active lifecycle targets still go through the ordinary resolver.
         return Ok(());
     }
     log_monitor_event(
@@ -6596,6 +6787,10 @@ fn apply_zone_fingerprint_reresolve(
         scan.records_scanned,
         scan.into_index_resources(),
     );
+    if index.complete {
+        persist_zone_fingerprint_index(config, &index, summary.started_unix_seconds);
+        classify_leftover_no_action(state_store, manifest, &index, summary.started_unix_seconds)?;
+    }
 
     let disk_ok = available_bytes_at(Path::new("/")).unwrap_or(0)
         >= crate::reresolve::MIN_FREE_BYTES_FOR_READMIT;

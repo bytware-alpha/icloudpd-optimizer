@@ -33,6 +33,12 @@ pub const RERESOLVE_ADMISSION_PROOF: &str = "reresolve_admission";
 /// Proof that a complete fingerprint scan found no matching RAW in the zone.
 pub const RAW_GONE_PROOF: &str = "raw_gone_fingerprint";
 
+/// Proof that a complete fingerprint scan found this NAS RAW still in the zone.
+pub const RAW_PRESENT_PROOF: &str = "raw_present_fingerprint";
+
+/// How long a persisted complete zone index may be reused for local classification.
+pub const INDEX_MAX_AGE_SECONDS: u64 = 6 * 60 * 60;
+
 /// Proof of a fresh re-check round (held, gated, or unknown-outcome).
 pub const RECHECK_PROOF: &str = "recheck_attempt";
 
@@ -47,6 +53,7 @@ pub enum IncompleteNoActionReason {
     NoDateCandidate,
     HeicOnlyWindow,
     Coexistence,
+    RawPresent,
 }
 
 impl IncompleteNoActionReason {
@@ -56,6 +63,7 @@ impl IncompleteNoActionReason {
             Self::NoDateCandidate => "no_date_candidate",
             Self::HeicOnlyWindow => "heic_only_window",
             Self::Coexistence => "coexistence",
+            Self::RawPresent => "raw_present",
         }
     }
 }
@@ -146,7 +154,7 @@ pub fn readmit_incomplete_no_action(
             to: State::NasVerified,
         });
     }
-    let Some(reason) = incomplete_no_action_reason(record) else {
+    let Some(reason) = admission_reason(record) else {
         return Err(ManifestError::InvalidTransition {
             asset_id: asset_id.to_string(),
             from: State::NoAction,
@@ -252,6 +260,7 @@ fn mark_raw_gone_record(
         .ok_or(ReresolveError::UnknownAsset)?;
     record.state = State::NoAction;
     record.updated_at = crate::manifest::current_timestamp();
+    record.proofs.remove(RAW_PRESENT_PROOF);
     record.proofs.insert(
         RAW_GONE_PROOF.to_string(),
         json!({
@@ -634,6 +643,8 @@ pub struct LeftInIcloudStats {
     pub by_state: BTreeMap<String, u64>,
     pub no_action_incomplete: u64,
     pub no_action_raw_gone: u64,
+    /// Non-deleted assets minus NoAction rows proven raw_gone.
+    pub raws_still_in_icloud: u64,
     pub needs_review: u64,
     pub in_queue: u64,
 }
@@ -672,6 +683,7 @@ pub fn left_in_icloud_stats(manifest: &Manifest) -> LeftInIcloudStats {
             State::Deleted => {}
         }
     }
+    stats.raws_still_in_icloud = stats.total.saturating_sub(stats.no_action_raw_gone);
     stats
 }
 
@@ -680,10 +692,269 @@ pub fn readmit_should_pause(free_bytes: u64) -> bool {
 }
 
 /// Hard cap so a quiet lane does not re-admit its entire leftover lifecycle
-/// budget in one pass (main's budget is 400). Leftover capacity still applies.
+/// budget in one pass (main's budget is 400). Classification is uncapped.
+/// Leftover capacity still applies.
 pub const MAX_READMIT_PER_SCAN: usize = 32;
 
-/// Bounded set of incomplete NoAction ids that may be re-admitted this pass.
+/// Why a NoAction row may enter the convert/upload/delete path.
+pub fn admission_reason(record: &AssetRecord) -> Option<IncompleteNoActionReason> {
+    if record.proofs.contains_key(RAW_GONE_PROOF) {
+        return None;
+    }
+    if record.proofs.contains_key(RAW_PRESENT_PROOF) {
+        return Some(IncompleteNoActionReason::RawPresent);
+    }
+    incomplete_no_action_reason(record)
+}
+
+pub fn nas_sha_and_size(record: &AssetRecord) -> Option<(String, u64)> {
+    let nas = record.proofs.get("nas")?;
+    let sha = nas.get("sha256").and_then(Value::as_str)?.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    let size = nas.get("size_bytes").and_then(Value::as_u64)?;
+    Some((sha.to_string(), size))
+}
+
+pub fn no_action_needs_classification(record: &AssetRecord) -> bool {
+    record.state == State::NoAction
+        && !record.proofs.contains_key(RAW_GONE_PROOF)
+        && nas_sha_and_size(record).is_some()
+}
+
+pub fn leftover_no_action_unclassified(manifest: &Manifest) -> bool {
+    manifest.records().values().any(|record| {
+        no_action_needs_classification(record) && !record.proofs.contains_key(RAW_PRESENT_PROOF)
+    })
+}
+
+fn already_classified_against(record: &AssetRecord, inventory_sha: &str) -> bool {
+    record
+        .proofs
+        .get(RAW_PRESENT_PROOF)
+        .and_then(|proof| proof.get("inventory_sha256"))
+        .and_then(Value::as_str)
+        == Some(inventory_sha)
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClassifyNoActionStats {
+    pub considered: u64,
+    pub raw_gone: u64,
+    pub raw_present: u64,
+    pub ambiguous: u64,
+    pub skipped: u64,
+}
+
+impl ClassifyNoActionStats {
+    pub fn changed(&self) -> bool {
+        self.raw_gone > 0 || self.raw_present > 0
+    }
+}
+
+/// Classify every leftover NoAction row against a complete zone index.
+/// This step is local and is not capped by `MAX_READMIT_PER_SCAN`.
+/// It never deletes and never admits into the lifecycle.
+pub fn classify_no_action_against_index(
+    manifest: &mut Manifest,
+    index: &ZoneFingerprintIndex,
+    now_unix_seconds: u64,
+) -> ClassifyNoActionStats {
+    let mut stats = ClassifyNoActionStats::default();
+    if !index.complete {
+        return stats;
+    }
+    let inventory_sha = index.inventory_sha256();
+    let asset_ids: Vec<String> = manifest
+        .records()
+        .iter()
+        .filter(|(_, record)| {
+            no_action_needs_classification(record)
+                && !already_classified_against(record, &inventory_sha)
+        })
+        .map(|(asset_id, _)| asset_id.clone())
+        .collect();
+    for asset_id in asset_ids {
+        stats.considered = stats.considered.saturating_add(1);
+        let Some(record) = manifest.get(&asset_id).ok() else {
+            stats.skipped = stats.skipped.saturating_add(1);
+            continue;
+        };
+        let Some((sha, size)) = nas_sha_and_size(record) else {
+            stats.skipped = stats.skipped.saturating_add(1);
+            continue;
+        };
+        match index.lookup_raw(&sha, size) {
+            FingerprintLookup::RawGone { .. } | FingerprintLookup::Absent => {
+                if mark_raw_gone_after_complete_scan(
+                    manifest,
+                    &asset_id,
+                    index,
+                    &sha,
+                    size,
+                    now_unix_seconds,
+                )
+                .is_ok()
+                {
+                    stats.raw_gone = stats.raw_gone.saturating_add(1);
+                } else {
+                    stats.skipped = stats.skipped.saturating_add(1);
+                }
+            }
+            FingerprintLookup::UniqueRaw { raw } => {
+                let evidence = RawPresentEvidence {
+                    record_name: raw.record_name.as_str(),
+                    size_bytes: raw.size_bytes,
+                    confirmed: raw
+                        .confirmed_sha256
+                        .as_deref()
+                        .is_some_and(|value| value == sha),
+                    coexistence: false,
+                };
+                if record_raw_present(manifest, &asset_id, index, evidence, now_unix_seconds)
+                    .is_ok()
+                {
+                    stats.raw_present = stats.raw_present.saturating_add(1);
+                } else {
+                    stats.skipped = stats.skipped.saturating_add(1);
+                }
+            }
+            FingerprintLookup::Coexistence { raw, .. } => {
+                let evidence = RawPresentEvidence {
+                    record_name: raw.record_name.as_str(),
+                    size_bytes: raw.size_bytes,
+                    confirmed: raw
+                        .confirmed_sha256
+                        .as_deref()
+                        .is_some_and(|value| value == sha),
+                    coexistence: true,
+                };
+                if record_raw_present(manifest, &asset_id, index, evidence, now_unix_seconds)
+                    .is_ok()
+                {
+                    stats.raw_present = stats.raw_present.saturating_add(1);
+                } else {
+                    stats.skipped = stats.skipped.saturating_add(1);
+                }
+            }
+            FingerprintLookup::Ambiguous { .. } => {
+                stats.ambiguous = stats.ambiguous.saturating_add(1);
+            }
+            FingerprintLookup::Incomplete => {
+                stats.skipped = stats.skipped.saturating_add(1);
+            }
+        }
+    }
+    stats
+}
+
+struct RawPresentEvidence<'a> {
+    record_name: &'a str,
+    size_bytes: u64,
+    confirmed: bool,
+    coexistence: bool,
+}
+
+fn record_raw_present(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    index: &ZoneFingerprintIndex,
+    evidence: RawPresentEvidence<'_>,
+    now_unix_seconds: u64,
+) -> Result<(), ManifestError> {
+    let record = manifest
+        .records_mut_for_reresolve(asset_id)
+        .ok_or_else(|| ManifestError::UnknownAsset {
+            asset_id: asset_id.to_string(),
+        })?;
+    if record.state != State::NoAction || record.proofs.contains_key(RAW_GONE_PROOF) {
+        return Err(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: record.state,
+            to: State::NoAction,
+        });
+    }
+    record.updated_at = crate::manifest::current_timestamp();
+    record.proofs.insert(
+        RAW_PRESENT_PROOF.to_string(),
+        json!({
+            "schema_version": 1,
+            "marked_at_unix_seconds": now_unix_seconds,
+            "index_complete": true,
+            "records_scanned": index.records_scanned,
+            "inventory_sha256": index.inventory_sha256(),
+            "icloud_record_present": true,
+            "size_bytes": evidence.size_bytes,
+            "hash_confirmed": evidence.confirmed,
+            "coexistence": evidence.coexistence,
+            "record_name": evidence.record_name,
+        }),
+    );
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedZoneFingerprintIndex {
+    schema_version: u64,
+    scanned_at_unix_seconds: u64,
+    inventory_sha256: String,
+    index: ZoneFingerprintIndex,
+}
+
+pub fn fingerprint_index_path(manifest_path: &Path) -> PathBuf {
+    manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("zone-fingerprint-index.json")
+}
+
+pub fn load_fresh_fingerprint_index(
+    path: &Path,
+    now_unix_seconds: u64,
+) -> Option<ZoneFingerprintIndex> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let persisted: PersistedZoneFingerprintIndex = serde_json::from_str(&raw).ok()?;
+    if persisted.schema_version != 1 {
+        return None;
+    }
+    if !persisted.index.complete || persisted.index.records_scanned == 0 {
+        return None;
+    }
+    if now_unix_seconds.saturating_sub(persisted.scanned_at_unix_seconds) > INDEX_MAX_AGE_SECONDS {
+        return None;
+    }
+    if persisted.inventory_sha256 != persisted.index.inventory_sha256() {
+        return None;
+    }
+    Some(persisted.index)
+}
+
+pub fn save_fingerprint_index(
+    path: &Path,
+    index: &ZoneFingerprintIndex,
+    scanned_at_unix_seconds: u64,
+) -> Result<(), String> {
+    if !index.complete {
+        return Err("refusing to persist an incomplete fingerprint index".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let persisted = PersistedZoneFingerprintIndex {
+        schema_version: 1,
+        scanned_at_unix_seconds,
+        inventory_sha256: index.inventory_sha256(),
+        index: index.clone(),
+    };
+    let body = serde_json::to_vec_pretty(&persisted).map_err(|error| error.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|error| error.to_string())
+}
+
+/// Bounded set of classified RAW-present NoAction ids that may be re-admitted
+/// this pass. Classification itself is not limited by this cap.
 pub fn select_readmit_batch(manifest: &Manifest, capacity: usize, free_bytes: u64) -> Vec<&str> {
     if capacity == 0 || readmit_should_pause(free_bytes) {
         return Vec::new();
@@ -694,7 +965,11 @@ pub fn select_readmit_batch(manifest: &Manifest, capacity: usize, free_bytes: u6
         if selected.len() >= limit {
             break;
         }
-        if no_action_is_incomplete(record) && !recheck_attempts_exhausted(record) {
+        if record.state == State::NoAction
+            && record.proofs.contains_key(RAW_PRESENT_PROOF)
+            && !record.proofs.contains_key(RAW_GONE_PROOF)
+            && !recheck_attempts_exhausted(record)
+        {
             selected.push(asset_id.as_str());
         }
     }
@@ -1025,6 +1300,7 @@ mod tests {
         let stats = left_in_icloud_stats(&manifest);
         assert_eq!(stats.total, 2);
         assert_eq!(stats.no_action_incomplete, 1);
+        assert_eq!(stats.raws_still_in_icloud, 2);
         assert_eq!(stats.in_queue, 1);
         assert_eq!(stats.by_state.get("no_action").copied(), Some(1));
     }
@@ -1050,7 +1326,11 @@ mod tests {
         assert!(readmit_should_pause(MIN_FREE_BYTES_FOR_READMIT - 1));
         assert!(!readmit_should_pause(MIN_FREE_BYTES_FOR_READMIT));
         let mut manifest = Manifest::new();
-        manifest.upsert(no_action_record("no_date_candidate", 0, 0));
+        let mut record = no_action_record("no_date_candidate", 0, 0);
+        record
+            .proofs
+            .insert(RAW_PRESENT_PROOF.to_string(), json!({"schema_version": 1}));
+        manifest.upsert(record);
         assert!(select_readmit_batch(&manifest, 10, MIN_FREE_BYTES_FOR_READMIT - 1).is_empty());
         assert_eq!(
             select_readmit_batch(&manifest, 10, MIN_FREE_BYTES_FOR_READMIT).len(),
@@ -1065,6 +1345,9 @@ mod tests {
             let mut record = no_action_record("no_date_candidate", 0, 0);
             record.asset_id = format!("raw-{index:04}");
             record.raw_path = format!("/nas/{index}.dng").into();
+            record
+                .proofs
+                .insert(RAW_PRESENT_PROOF.to_string(), json!({"schema_version": 1}));
             manifest.upsert(record);
         }
         assert_eq!(
@@ -1095,5 +1378,111 @@ mod tests {
             index.lookup_raw("missing", 100),
             FingerprintLookup::RawGone { .. }
         ));
+    }
+
+    #[test]
+    fn classify_batch_is_not_capped_by_readmit_limit() {
+        let mut manifest = Manifest::new();
+        let mut resources = vec![heic_resource("heic-1", 5, None)];
+        for index in 0..(MAX_READMIT_PER_SCAN + 16) {
+            let mut record = no_action_record("no_raw_resource", 28, 0);
+            record.asset_id = format!("raw-gone-{index:04}");
+            record.raw_path = format!("/nas/gone-{index}.dng").into();
+            record.proofs.insert(
+                "nas".to_string(),
+                json!({"sha256": format!("gone{index:04}"), "size_bytes": 1000 + index as u64}),
+            );
+            manifest.upsert(record);
+        }
+        for index in 0..8 {
+            let mut record = no_action_record("no_date_candidate", 0, 0);
+            record.asset_id = format!("raw-here-{index:04}");
+            record.raw_path = format!("/nas/here-{index}.dng").into();
+            let size = 5000 + index as u64;
+            record.proofs.insert(
+                "nas".to_string(),
+                json!({"sha256": format!("here{index:04}"), "size_bytes": size}),
+            );
+            resources.push(raw_resource(&format!("icloud-{index}"), size, None));
+            manifest.upsert(record);
+        }
+        let index = ZoneFingerprintIndex::from_scanned(true, 40, resources);
+        let stats = classify_no_action_against_index(&mut manifest, &index, 10);
+        assert_eq!(stats.raw_gone, (MAX_READMIT_PER_SCAN + 16) as u64);
+        assert_eq!(stats.raw_present, 8);
+        assert!(stats.raw_gone > MAX_READMIT_PER_SCAN as u64);
+        assert_eq!(
+            select_readmit_batch(&manifest, 400, MIN_FREE_BYTES_FOR_READMIT).len(),
+            8
+        );
+        assert_eq!(left_in_icloud_stats(&manifest).raws_still_in_icloud, 8);
+        assert_eq!(
+            left_in_icloud_stats(&manifest).no_action_raw_gone,
+            stats.raw_gone
+        );
+    }
+
+    #[test]
+    fn classify_does_not_mark_raw_gone_on_incomplete_index() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(no_action_record("no_raw_resource", 28, 0));
+        let index = ZoneFingerprintIndex::from_scanned(false, 0, Vec::new());
+        let stats = classify_no_action_against_index(&mut manifest, &index, 10);
+        assert_eq!(stats, ClassifyNoActionStats::default());
+        assert!(
+            !manifest
+                .get("raw-test")
+                .unwrap()
+                .proofs
+                .contains_key(RAW_GONE_PROOF)
+        );
+    }
+
+    #[test]
+    fn readmit_accepts_raw_present_proof_and_refuses_raw_gone() {
+        let mut manifest = Manifest::new();
+        let mut record = no_action_record("replacement_present", 1607, 1);
+        record.updated_at = "1.000000000Z".to_string();
+        record
+            .proofs
+            .insert(RAW_PRESENT_PROOF.to_string(), json!({"schema_version": 1}));
+        manifest.upsert(record);
+        let reason = readmit_incomplete_no_action(&mut manifest, "raw-test", 9).unwrap();
+        assert_eq!(reason, IncompleteNoActionReason::RawPresent);
+        assert_eq!(manifest.get("raw-test").unwrap().state, State::NasVerified);
+    }
+
+    #[test]
+    fn fingerprint_index_roundtrip_rejects_stale_and_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zone-fingerprint-index.json");
+        let index = ZoneFingerprintIndex::from_scanned(
+            true,
+            2,
+            vec![
+                raw_resource("asset-1", 10, None),
+                heic_resource("h", 2, None),
+            ],
+        );
+        save_fingerprint_index(&path, &index, 1_000).unwrap();
+        assert!(load_fresh_fingerprint_index(&path, 1_000 + 60).is_some());
+        assert!(load_fresh_fingerprint_index(&path, 1_000 + INDEX_MAX_AGE_SECONDS + 1).is_none());
+        let incomplete = ZoneFingerprintIndex::from_scanned(false, 2, Vec::new());
+        assert!(save_fingerprint_index(&path, &incomplete, 1_000).is_err());
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !body.contains("http"),
+            "persisted index must not include URLs"
+        );
+    }
+
+    #[test]
+    fn unclassified_incomplete_is_not_admitted_after_classify_path() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(no_action_record("no_date_candidate", 0, 0));
+        assert!(
+            select_readmit_batch(&manifest, 10, MIN_FREE_BYTES_FOR_READMIT).is_empty(),
+            "admission requires a raw_present classification"
+        );
     }
 }
