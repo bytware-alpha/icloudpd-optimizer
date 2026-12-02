@@ -1584,12 +1584,18 @@ pub fn run_monitor_once(
             );
         }
         run_stuck_sweep(config, &state_store, &mut manifest, started)?;
+        // The zone index is only reusable for six hours. If it lapses while
+        // the lifecycle has room, rescan it: without a fresh index no
+        // untracked RAW is admitted and the lane runs dry.
+        let wants_fresh_index =
+            config.max_lifecycle_per_scan > pending_lifecycle_count_for_config(&manifest, config);
         ensure_no_action_fingerprint_classification(
             config,
             &state_store,
             &mut manifest,
             &mut summary,
             started,
+            wants_fresh_index,
         )?;
         let pending = pending_lifecycle_count_for_config(&manifest, config);
         let capacity = config.max_lifecycle_per_scan.saturating_sub(pending);
@@ -6977,6 +6983,7 @@ fn ensure_no_action_fingerprint_classification(
     manifest: &mut Manifest,
     summary: &mut MonitorScanSummary,
     started_unix_seconds: u64,
+    refresh_for_admission: bool,
 ) -> Result<(), MonitorError> {
     if let Some(index) = load_fresh_zone_fingerprint_index(config) {
         log_monitor_event(
@@ -6990,9 +6997,13 @@ fn ensure_no_action_fingerprint_classification(
         classify_leftover_no_action(state_store, manifest, &index, started_unix_seconds)?;
         return Ok(());
     }
-    if !crate::reresolve::leftover_no_action_unclassified(manifest) {
+    let leftover_unclassified = crate::reresolve::leftover_no_action_unclassified(manifest);
+    if !leftover_unclassified && !refresh_for_admission {
         return Ok(());
     }
+    // A refresh that only keeps untracked-RAW admission supplied is best
+    // effort: it must never fail the scan or the monitor run.
+    let optional_refresh = !leftover_unclassified;
     if rolling_network_paused() {
         log_monitor_event(
             "zone_fingerprint_scan_deferred",
@@ -7001,7 +7012,18 @@ fn ensure_no_action_fingerprint_classification(
         );
         return Ok(());
     }
-    let session = load_lane_cloudkit_session(config)?;
+    let session = match load_lane_cloudkit_session(config) {
+        Ok(session) => session,
+        Err(_) if optional_refresh => {
+            log_monitor_event(
+                "zone_fingerprint_scan_deferred",
+                started_unix_seconds,
+                json!({ "reason": "no_usable_session_for_optional_refresh" }),
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
     let leftover = manifest
@@ -7017,7 +7039,11 @@ fn ensure_no_action_fingerprint_classification(
             "start_rank": 0,
             "page_size": config.cloudkit_page_size,
             "max_pages": config.cloudkit_max_pages,
-            "reason": "leftover_no_action_classification",
+            "reason": if refresh_for_admission {
+                "index_lapsed_with_lifecycle_room"
+            } else {
+                "leftover_no_action_classification"
+            },
         }),
     );
     let started = current_unix_seconds();
@@ -7029,7 +7055,9 @@ fn ensure_no_action_fingerprint_classification(
         Ok(scan) => scan,
         Err(error) => {
             let message = error.to_string();
-            record_monitor_failure(summary, message.clone());
+            if !optional_refresh {
+                record_monitor_failure(summary, message.clone());
+            }
             log_monitor_event(
                 "zone_fingerprint_scan_finished",
                 started_unix_seconds,
