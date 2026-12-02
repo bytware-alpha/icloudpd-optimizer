@@ -336,6 +336,12 @@ impl Manifest {
         &self.records
     }
 
+    /// Restricted mutator for the reresolve/re-admit path. Callers must keep
+    /// typestate rules: never use this to jump to `deleted` or to mint a delete.
+    pub(crate) fn records_mut_for_reresolve(&mut self, asset_id: &str) -> Option<&mut AssetRecord> {
+        self.records.get_mut(asset_id)
+    }
+
     #[cfg(test)]
     pub(crate) fn replace_record_unchecked_for_tamper_test(&mut self, record: AssetRecord) {
         self.records.insert(record.asset_id.clone(), record);

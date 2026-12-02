@@ -2572,6 +2572,275 @@ fn cloudkit_original_asset_inventory_fingerprint(
     }
 }
 
+/// In-memory zone walk used to re-resolve frozen NoAction photos by size and
+/// confirmed SHA-256. Download URLs may be present only while this scan is
+/// live; they must never be written to a cache or log.
+#[derive(Clone, Debug, Default)]
+pub struct ZoneFingerprintScan {
+    pub complete: bool,
+    pub zone_busy: bool,
+    pub records_scanned: u64,
+    pub pages_read: u64,
+    pub resources: Vec<ZoneFingerprintScannedResource>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ZoneFingerprintScannedResource {
+    pub record_name: String,
+    pub record_change_tag: String,
+    pub size_bytes: u64,
+    pub is_raw: bool,
+    pub file_checksum: Option<String>,
+    pub fingerprint: Option<String>,
+    pub download_url: Option<Url>,
+    pub raw_resource_count: u32,
+}
+
+impl ZoneFingerprintScan {
+    pub fn into_index_resources(self) -> Vec<crate::reresolve::IndexedResource> {
+        self.resources
+            .into_iter()
+            .map(|resource| crate::reresolve::IndexedResource {
+                record_name: resource.record_name,
+                record_change_tag: resource.record_change_tag,
+                size_bytes: resource.size_bytes,
+                kind: if resource.is_raw {
+                    crate::reresolve::IndexedResourceKind::Raw
+                } else {
+                    crate::reresolve::IndexedResourceKind::Heic
+                },
+                confirmed_sha256: None,
+                file_checksum: resource.file_checksum.or(resource.fingerprint),
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn is_cloudkit_zone_busy(error: &UploadError) -> bool {
+    match error {
+        UploadError::UploadHttpStatus {
+            operation,
+            status: 409,
+        } if *operation == "records_query" => true,
+        other => other.to_string().contains("ZONE_BUSY"),
+    }
+}
+
+impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
+    /// Page the whole zone from rank 0. Does not download resources.
+    /// A 409 / ZONE_BUSY response returns the pages already collected and
+    /// marks the scan incomplete.
+    pub fn scan_zone_fingerprints(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        page_size: u64,
+        max_pages: u64,
+    ) -> Result<ZoneFingerprintScan, UploadError> {
+        if page_size == 0 || max_pages == 0 {
+            return Err(UploadError::InvalidCloudKitOriginalAssetRequest(
+                "fingerprint zone scan requires a positive page size and max_pages",
+            ));
+        }
+        let mut scan = ZoneFingerprintScan::default();
+        let mut continuation_marker: Option<String> = None;
+        // Always start at rank 0 so earlier records are not skipped.
+        let start_rank = 0_u64;
+        loop {
+            if scan.pages_read >= max_pages {
+                scan.complete = false;
+                return Ok(scan);
+            }
+            let payload = cloudkit_original_asset_query_payload(
+                start_rank,
+                page_size,
+                continuation_marker.as_deref(),
+                &session.zone,
+            );
+            let response = match self.transport.post_records_query(session, payload) {
+                Ok(response) => response,
+                Err(error) if is_cloudkit_zone_busy(&error) => {
+                    scan.zone_busy = true;
+                    scan.complete = false;
+                    return Ok(scan);
+                }
+                Err(error) => return Err(error),
+            };
+            scan.pages_read = scan.pages_read.saturating_add(1);
+            let page = parse_zone_fingerprint_query_response(response, &session.zone)?;
+            if page.incomplete {
+                scan.complete = false;
+            }
+            scan.records_scanned = scan.records_scanned.saturating_add(page.records_scanned);
+            scan.resources.extend(page.resources);
+            continuation_marker = page.continuation_marker;
+            if continuation_marker.is_none() {
+                if !page.incomplete {
+                    scan.complete = true;
+                }
+                return Ok(scan);
+            }
+        }
+    }
+
+    pub fn confirm_resource_sha256(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        download_url: &Url,
+        expected_size_bytes: u64,
+    ) -> Result<String, UploadError> {
+        let download =
+            self.transport
+                .download_resource(session, download_url, expected_size_bytes)?;
+        if download.size_bytes != expected_size_bytes {
+            return Err(UploadError::CloudKitOriginalAssetDownloadSizeMismatch {
+                expected: expected_size_bytes,
+                actual: download.size_bytes,
+            });
+        }
+        Ok(download.sha256)
+    }
+}
+
+struct ZoneFingerprintQueryPage {
+    continuation_marker: Option<String>,
+    records_scanned: u64,
+    incomplete: bool,
+    resources: Vec<ZoneFingerprintScannedResource>,
+}
+
+fn parse_zone_fingerprint_query_response(
+    value: Value,
+    destination: &CloudKitLibraryDestination,
+) -> Result<ZoneFingerprintQueryPage, UploadError> {
+    let records = value.get("records").and_then(Value::as_array).ok_or(
+        UploadError::InvalidCloudKitOriginalAssetResponse(
+            "records/query response must include records",
+        ),
+    )?;
+    let continuation_marker = parse_cloudkit_continuation_marker(&value)?;
+    let mut assets = Vec::new();
+    let mut masters = BTreeMap::new();
+    for record in records {
+        if record.get("serverErrorCode").is_some() {
+            return Err(UploadError::InvalidCloudKitOriginalAssetResponse(
+                "records/query returned a record error",
+            ));
+        }
+        let record_type = required_record_string(record, "recordType")?;
+        match record_type {
+            "CPLAsset" => assets.push(parse_cloudkit_asset_record(record, destination)?),
+            "CPLMaster" => {
+                validate_original_asset_zone_identity(
+                    record.get("zoneID"),
+                    destination,
+                    "CPLMaster zone differs from the requested destination",
+                )?;
+                let record_name = required_record_string(record, "recordName")?.to_string();
+                if masters.insert(record_name, record).is_some() {
+                    return Err(UploadError::InvalidCloudKitOriginalAssetResponse(
+                        "records/query returned duplicate CPLMaster recordName",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut resources = Vec::new();
+    let mut incomplete = false;
+    let records_scanned = assets.len() as u64;
+    for asset in assets {
+        let Some(master) = masters.get(&asset.master_record_name) else {
+            incomplete = true;
+            continue;
+        };
+        let scanned = match zone_fingerprint_resources_for_pair(&asset, master) {
+            Ok(scanned) => scanned,
+            Err(_) => {
+                incomplete = true;
+                continue;
+            }
+        };
+        resources.extend(scanned);
+    }
+    Ok(ZoneFingerprintQueryPage {
+        continuation_marker,
+        records_scanned,
+        incomplete,
+        resources,
+    })
+}
+
+fn zone_fingerprint_resources_for_pair(
+    asset: &CloudKitAssetRecord,
+    master: &Value,
+) -> Result<Vec<ZoneFingerprintScannedResource>, UploadError> {
+    let mut scanned = Vec::new();
+    let mut raw_count = 0_u32;
+    for record in [&asset.record, master] {
+        let fields = record_fields(record)?;
+        for prefix in [
+            "resOriginal",
+            "resOriginalAlt",
+            "resSidecar",
+            "resOriginalVidCompl",
+        ] {
+            let resource_field = format!("{prefix}Res");
+            let Some(resource_field_value) = fields.get(&resource_field) else {
+                continue;
+            };
+            let Some(resource) = field_value_object(resource_field_value) else {
+                return Err(UploadError::InvalidCloudKitOriginalAssetResponse(
+                    "CloudKit original resource field is malformed",
+                ));
+            };
+            let Some(size_bytes) = resource_size_bytes(resource) else {
+                return Err(UploadError::InvalidCloudKitOriginalAssetResponse(
+                    "CloudKit original resource missing size",
+                ));
+            };
+            let file_type_key = format!("{prefix}FileType");
+            let Some(file_type) = field_string(fields, &file_type_key) else {
+                return Err(UploadError::InvalidCloudKitOriginalAssetResponse(
+                    "CloudKit original resource missing file type",
+                ));
+            };
+            let is_raw = if resource_type_is_raw(file_type) {
+                true
+            } else if resource_type_is_heic(file_type) {
+                false
+            } else {
+                continue;
+            };
+            if is_raw {
+                raw_count = raw_count.saturating_add(1);
+            }
+            let fingerprint_key = format!("{prefix}Fingerprint");
+            let fingerprint = field_string(fields, &fingerprint_key).map(str::to_string);
+            let file_checksum = resource
+                .get("fileChecksum")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string);
+            let download_url = resource_download_url(resource).ok();
+            scanned.push(ZoneFingerprintScannedResource {
+                record_name: asset.record_name.clone(),
+                record_change_tag: asset.record_change_tag.clone(),
+                size_bytes,
+                is_raw,
+                file_checksum,
+                fingerprint,
+                download_url,
+                raw_resource_count: 0,
+            });
+        }
+    }
+    for resource in &mut scanned {
+        resource.raw_resource_count = raw_count;
+    }
+    Ok(scanned)
+}
+
 pub struct ReqwestPhotosUploadTransport {
     client: reqwest::blocking::Client,
 }
@@ -9071,3 +9340,81 @@ mod shared_library_move_tests {
 #[cfg(test)]
 #[path = "upload_delete_wire_tests.rs"]
 mod delete_wire_tests;
+
+#[cfg(test)]
+mod zone_fingerprint_scan_tests {
+    use super::*;
+
+    fn zone_asset_and_master() -> Value {
+        let zone = json!({"zoneName": PRIMARY_SYNC_ZONE});
+        json!({
+            "records": [
+                {
+                    "recordName": "asset-1",
+                    "recordType": "CPLAsset",
+                    "recordChangeTag": "tag-1",
+                    "zoneID": zone,
+                    "fields": {
+                        "masterRef": {"value": {"recordName": "master-1", "zoneID": zone}},
+                        "assetDate": {"value": 1_700_000_000},
+                        "resOriginalFileType": {"value": "public.adobe.raw-image"},
+                        "resOriginalFingerprint": {"value": "fp-raw-1"},
+                        "resOriginalRes": {"value": {
+                            "size": 1234,
+                            "fileChecksum": "cksum-1",
+                            "downloadURL": "https://cvws.icloud-content.com/B/raw1"
+                        }}
+                    }
+                },
+                {
+                    "recordName": "master-1",
+                    "recordType": "CPLMaster",
+                    "recordChangeTag": "mtag-1",
+                    "zoneID": zone,
+                    "fields": {}
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn fingerprint_page_indexes_raw_without_keeping_urls_in_index() {
+        let page = parse_zone_fingerprint_query_response(
+            zone_asset_and_master(),
+            &CloudKitLibraryDestination::primary_sync(),
+        )
+        .unwrap();
+        assert_eq!(page.records_scanned, 1);
+        assert!(!page.incomplete);
+        assert_eq!(page.resources.len(), 1);
+        assert!(page.resources[0].is_raw);
+        assert_eq!(page.resources[0].size_bytes, 1234);
+        assert_eq!(page.resources[0].fingerprint.as_deref(), Some("fp-raw-1"));
+        assert!(page.resources[0].download_url.is_some());
+        let scan = ZoneFingerprintScan {
+            complete: true,
+            records_scanned: page.records_scanned,
+            resources: page.resources,
+            ..ZoneFingerprintScan::default()
+        };
+        let resources = scan.into_index_resources();
+        assert_eq!(resources[0].file_checksum.as_deref(), Some("cksum-1"));
+        let encoded = serde_json::to_string(&resources).unwrap();
+        assert!(!encoded.contains("cvws.icloud-content.com"));
+        assert!(!encoded.contains("download"));
+    }
+
+    #[test]
+    fn zone_busy_is_detected_from_records_query_409() {
+        let error = UploadError::UploadHttpStatus {
+            operation: "records_query",
+            status: 409,
+        };
+        assert!(is_cloudkit_zone_busy(&error));
+        let other = UploadError::UploadHttpStatus {
+            operation: "records_modify",
+            status: 409,
+        };
+        assert!(!is_cloudkit_zone_busy(&other));
+    }
+}

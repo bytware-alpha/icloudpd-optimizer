@@ -1,0 +1,1070 @@
+//! Re-admit incomplete NoAction photos, re-resolve them by a per-zone
+//! fingerprint index, re-check held or gated assets, and report what is
+//! still in iCloud.
+//!
+//! Safety rules this module must not weaken:
+//! - A delete still requires a `DeleteAuthorized` token from the normal path.
+//! - A RAW that is truly gone is marked, never deleted again.
+//! - An empty or incomplete zone scan is not terminal.
+//! - Same-stem suffix duplicates are not converted twice.
+//! - SharedSync deletes are blocked until the destination is verified.
+//! - Session cookies, tokens, and owner identifiers are never printed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::manifest::{AssetRecord, Manifest, ManifestError, State};
+use crate::upload::CloudKitDatabaseScope;
+
+/// Retry cap for re-check / re-resolve rounds. After this, the photo stays
+/// in iCloud with its reason and is never deleted by this path.
+pub const RECHECK_ATTEMPT_CAP: u32 = 3;
+
+/// Pause re-admits when the Mac's boot volume has less than this many bytes free.
+pub const MIN_FREE_BYTES_FOR_READMIT: u64 = 15 * 1024 * 1024 * 1024;
+
+/// Proof recorded when an incomplete NoAction asset is moved back to NasVerified.
+pub const RERESOLVE_ADMISSION_PROOF: &str = "reresolve_admission";
+
+/// Proof that a complete fingerprint scan found no matching RAW in the zone.
+pub const RAW_GONE_PROOF: &str = "raw_gone_fingerprint";
+
+/// Proof of a fresh re-check round (held, gated, or unknown-outcome).
+pub const RECHECK_PROOF: &str = "recheck_attempt";
+
+/// Proof that a complete fresh verification cleared prior failure_history.
+pub const FAILURES_CLEARED_BY_RECHECK_PROOF: &str = "failures_cleared_by_recheck";
+
+/// Why a stored NoAction record may be re-admitted. Absence means the
+/// current evidence is not a known incomplete case (do not auto-re-admit).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IncompleteNoActionReason {
+    EmptyScan,
+    NoDateCandidate,
+    HeicOnlyWindow,
+    Coexistence,
+}
+
+impl IncompleteNoActionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyScan => "empty_scan",
+            Self::NoDateCandidate => "no_date_candidate",
+            Self::HeicOnlyWindow => "heic_only_window",
+            Self::Coexistence => "coexistence",
+        }
+    }
+}
+
+/// Returns the incomplete-evidence reason when `NoAction` must not stay terminal.
+pub fn incomplete_no_action_reason(record: &AssetRecord) -> Option<IncompleteNoActionReason> {
+    if record.state != State::NoAction {
+        return None;
+    }
+    if record.proofs.contains_key(RAW_GONE_PROOF) {
+        return None;
+    }
+    let resolution = record.proofs.get("original_asset_resolution")?;
+    let disposition = resolution
+        .get("disposition")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let records_scanned = resolution
+        .get("inventory")
+        .and_then(|inventory| inventory.get("records_scanned"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let observations = resolution.get("observations");
+    let date_candidates = observations
+        .and_then(|value| value.get("date_candidates"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let raw_resources = observations
+        .and_then(|value| value.get("raw_resources"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    if records_scanned == 0 {
+        return Some(IncompleteNoActionReason::EmptyScan);
+    }
+    match disposition {
+        "no_date_candidate" => Some(IncompleteNoActionReason::NoDateCandidate),
+        "no_raw_resource" => Some(IncompleteNoActionReason::HeicOnlyWindow),
+        "replacement_present" if raw_resources == 0 => {
+            Some(IncompleteNoActionReason::HeicOnlyWindow)
+        }
+        "coexistence" => Some(IncompleteNoActionReason::Coexistence),
+        _ if date_candidates > 0 && raw_resources == 0 => {
+            Some(IncompleteNoActionReason::HeicOnlyWindow)
+        }
+        _ => None,
+    }
+}
+
+pub fn no_action_is_incomplete(record: &AssetRecord) -> bool {
+    incomplete_no_action_reason(record).is_some()
+}
+
+pub fn reresolve_attempts(record: &AssetRecord) -> u32 {
+    record
+        .proofs
+        .get(RERESOLVE_ADMISSION_PROOF)
+        .and_then(|proof| proof.get("attempts"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            record
+                .proofs
+                .get(RECHECK_PROOF)
+                .and_then(|proof| proof.get("attempts"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32
+}
+
+pub fn recheck_attempts_exhausted(record: &AssetRecord) -> bool {
+    reresolve_attempts(record) >= RECHECK_ATTEMPT_CAP
+}
+
+/// Move an incomplete NoAction record back to NasVerified so the normal
+/// convert/upload/verify/delete path can run. Refuses settled or capped
+/// records. Does not delete anything.
+pub fn readmit_incomplete_no_action(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    now_unix_seconds: u64,
+) -> Result<IncompleteNoActionReason, ManifestError> {
+    let record = manifest.get(asset_id)?;
+    if record.state != State::NoAction {
+        return Err(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: record.state,
+            to: State::NasVerified,
+        });
+    }
+    let Some(reason) = incomplete_no_action_reason(record) else {
+        return Err(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: State::NoAction,
+            to: State::NasVerified,
+        });
+    };
+    if recheck_attempts_exhausted(record) {
+        return Err(ManifestError::InvalidTransition {
+            asset_id: asset_id.to_string(),
+            from: State::NoAction,
+            to: State::NasVerified,
+        });
+    }
+    let attempts = reresolve_attempts(record).saturating_add(1);
+    let prior = record.proofs.get("original_asset_resolution").cloned();
+    let updated_at = record.updated_at.clone();
+    let record = manifest
+        .records_mut_for_reresolve(asset_id)
+        .ok_or_else(|| ManifestError::UnknownAsset {
+            asset_id: asset_id.to_string(),
+        })?;
+    record.state = State::NasVerified;
+    if let Some(prior) = prior {
+        record
+            .proofs
+            .insert("prior_original_asset_resolution".to_string(), prior);
+    }
+    record.proofs.remove("original_asset");
+    record.proofs.remove("delete_eligibility");
+    record.proofs.remove("delete_approval");
+    record.proofs.insert(
+        RERESOLVE_ADMISSION_PROOF.to_string(),
+        json!({
+            "schema_version": 1,
+            "reason": reason.as_str(),
+            "attempts": attempts,
+            "admitted_at_unix_seconds": now_unix_seconds,
+        }),
+    );
+    let _ = updated_at;
+    Ok(reason)
+}
+
+/// Mark a NoAction (or just-resolved) asset as already optimized after a
+/// *complete* fingerprint scan found no matching RAW. Never issues a delete.
+pub fn mark_raw_gone_after_complete_scan(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    index: &ZoneFingerprintIndex,
+    nas_sha256: &str,
+    nas_size_bytes: u64,
+    now_unix_seconds: u64,
+) -> Result<(), ReresolveError> {
+    if !index.complete {
+        return Err(ReresolveError::IncompleteIndex);
+    }
+    match index.lookup_raw(nas_sha256, nas_size_bytes) {
+        FingerprintLookup::UniqueRaw { .. } | FingerprintLookup::Coexistence { .. } => {
+            Err(ReresolveError::RawStillPresent)
+        }
+        FingerprintLookup::Ambiguous { .. } => Err(ReresolveError::Ambiguous),
+        FingerprintLookup::Incomplete => Err(ReresolveError::IncompleteIndex),
+        FingerprintLookup::RawGone { replacement } => {
+            let replacement_present = replacement.is_some();
+            mark_raw_gone_record(
+                manifest,
+                asset_id,
+                index,
+                nas_size_bytes,
+                now_unix_seconds,
+                replacement_present,
+            )
+        }
+        FingerprintLookup::Absent => mark_raw_gone_record(
+            manifest,
+            asset_id,
+            index,
+            nas_size_bytes,
+            now_unix_seconds,
+            false,
+        ),
+    }
+}
+
+fn mark_raw_gone_record(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    index: &ZoneFingerprintIndex,
+    nas_size_bytes: u64,
+    now_unix_seconds: u64,
+    replacement_present: bool,
+) -> Result<(), ReresolveError> {
+    let record = manifest
+        .get(asset_id)
+        .map_err(|_| ReresolveError::UnknownAsset)?;
+    if matches!(
+        record.state,
+        State::Deleted | State::DeleteApproved | State::DeleteEligible
+    ) {
+        return Err(ReresolveError::NotEligible);
+    }
+    let record = manifest
+        .records_mut_for_reresolve(asset_id)
+        .ok_or(ReresolveError::UnknownAsset)?;
+    record.state = State::NoAction;
+    record.proofs.insert(
+        RAW_GONE_PROOF.to_string(),
+        json!({
+            "schema_version": 1,
+            "marked_at_unix_seconds": now_unix_seconds,
+            "index_complete": true,
+            "records_scanned": index.records_scanned,
+            "nas_size_bytes": nas_size_bytes,
+            "replacement_present": replacement_present,
+        }),
+    );
+    Ok(())
+}
+
+/// Whether a complete fresh verification may clear `failure_history`.
+pub fn failures_cleared_by_recheck(record: &AssetRecord) -> bool {
+    record
+        .proofs
+        .get(FAILURES_CLEARED_BY_RECHECK_PROOF)
+        .and_then(|proof| proof.get("cleared_at_unix_seconds"))
+        .and_then(Value::as_u64)
+        .is_some()
+}
+
+pub fn record_failures_cleared_by_recheck(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    now_unix_seconds: u64,
+) -> Result<(), ManifestError> {
+    let record = manifest
+        .records_mut_for_reresolve(asset_id)
+        .ok_or_else(|| ManifestError::UnknownAsset {
+            asset_id: asset_id.to_string(),
+        })?;
+    record.proofs.insert(
+        FAILURES_CLEARED_BY_RECHECK_PROOF.to_string(),
+        json!({
+            "schema_version": 1,
+            "cleared_at_unix_seconds": now_unix_seconds,
+        }),
+    );
+    Ok(())
+}
+
+pub fn bump_recheck_attempt(
+    manifest: &mut Manifest,
+    asset_id: &str,
+    reason: &str,
+    now_unix_seconds: u64,
+) -> Result<u32, ManifestError> {
+    let current = reresolve_attempts(manifest.get(asset_id)?);
+    if current >= RECHECK_ATTEMPT_CAP {
+        return Ok(current);
+    }
+    let attempts = current.saturating_add(1);
+    let record = manifest
+        .records_mut_for_reresolve(asset_id)
+        .ok_or_else(|| ManifestError::UnknownAsset {
+            asset_id: asset_id.to_string(),
+        })?;
+    record.proofs.insert(
+        RECHECK_PROOF.to_string(),
+        json!({
+            "schema_version": 1,
+            "reason": reason,
+            "attempts": attempts,
+            "attempted_at_unix_seconds": now_unix_seconds,
+        }),
+    );
+    Ok(attempts)
+}
+
+/// Record names / change tags only. Never includes cookies or download URLs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IndexedResource {
+    pub record_name: String,
+    pub record_change_tag: String,
+    pub size_bytes: u64,
+    pub kind: IndexedResourceKind,
+    /// Confirmed SHA-256 after a local NAS match or a prior proof. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_sha256: Option<String>,
+    /// CloudKit resource fileChecksum, used as a metadata fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_checksum: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexedResourceKind {
+    Raw,
+    Heic,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ZoneFingerprintIndex {
+    pub schema_version: u64,
+    pub complete: bool,
+    pub records_scanned: u64,
+    pub resources: Vec<IndexedResource>,
+}
+
+impl ZoneFingerprintIndex {
+    pub fn new_complete(resources: Vec<IndexedResource>) -> Self {
+        let records_scanned = resources
+            .iter()
+            .map(|resource| resource.record_name.as_str())
+            .collect::<BTreeSet<_>>()
+            .len() as u64;
+        Self {
+            schema_version: 1,
+            complete: true,
+            records_scanned,
+            resources,
+        }
+    }
+
+    pub fn incomplete(resources: Vec<IndexedResource>) -> Self {
+        let mut index = Self::new_complete(resources);
+        index.complete = false;
+        index
+    }
+
+    pub fn from_scanned(
+        complete: bool,
+        records_scanned: u64,
+        resources: Vec<IndexedResource>,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            complete,
+            records_scanned,
+            resources,
+        }
+    }
+
+    pub fn confirm_raw(&mut self, record_name: &str, size_bytes: u64, sha256: &str) {
+        for resource in &mut self.resources {
+            if resource.kind == IndexedResourceKind::Raw
+                && resource.record_name == record_name
+                && resource.size_bytes == size_bytes
+            {
+                resource.confirmed_sha256 = Some(sha256.to_string());
+            }
+        }
+    }
+
+    pub fn inventory_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"fingerprint-zone-v1");
+        hasher.update([u8::from(self.complete)]);
+        hasher.update(self.records_scanned.to_le_bytes());
+        for resource in &self.resources {
+            hasher.update(resource.record_name.as_bytes());
+            hasher.update([0]);
+            hasher.update(resource.record_change_tag.as_bytes());
+            hasher.update([0]);
+            hasher.update(resource.size_bytes.to_le_bytes());
+            hasher.update([match resource.kind {
+                IndexedResourceKind::Raw => 1,
+                IndexedResourceKind::Heic => 2,
+            }]);
+            if let Some(checksum) = &resource.file_checksum {
+                hasher.update(checksum.as_bytes());
+            }
+            hasher.update([0]);
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    pub fn lookup_raw(&self, nas_sha256: &str, nas_size_bytes: u64) -> FingerprintLookup<'_> {
+        let raw: Vec<&IndexedResource> = self
+            .resources
+            .iter()
+            .filter(|resource| {
+                resource.kind == IndexedResourceKind::Raw && resource.size_bytes == nas_size_bytes
+            })
+            .collect();
+        let hash_matches: Vec<&IndexedResource> = raw
+            .iter()
+            .copied()
+            .filter(|resource| {
+                resource
+                    .confirmed_sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha == nas_sha256)
+            })
+            .collect();
+        // A unique confirmed hash wins over size-only candidates.
+        match hash_matches.len() {
+            1 => {
+                let raw_hit = hash_matches[0];
+                if let Some(heic) = self.resources.iter().find(|resource| {
+                    resource.kind == IndexedResourceKind::Heic
+                        && resource.record_name == raw_hit.record_name
+                }) {
+                    return FingerprintLookup::Coexistence {
+                        raw: raw_hit,
+                        replacement: heic,
+                    };
+                }
+                // Distinct HEIC record with a confirmed hash is coexistence too
+                // only when it is a replacement for this RAW; size-only HEICs
+                // on other records are ignored here.
+                FingerprintLookup::UniqueRaw { raw: raw_hit }
+            }
+            n if n > 1 => FingerprintLookup::Ambiguous { count: n },
+            _ => {
+                // No confirmed hash. Incomplete scans must never report RAW
+                // gone; a confirmed hash (handled above) may still resolve.
+                if !self.complete {
+                    return FingerprintLookup::Incomplete;
+                }
+                // If no RAW even has this size in a complete scan, the RAW is
+                // gone. Size-only RAW hits need a later hash confirm; treat
+                // multiple as ambiguous, a single one as a unique candidate
+                // the caller must confirm against the NAS (never by re-deleting).
+                if raw.is_empty() {
+                    let replacement = self
+                        .resources
+                        .iter()
+                        .find(|resource| resource.kind == IndexedResourceKind::Heic);
+                    if replacement.is_some() || self.records_scanned > 0 {
+                        FingerprintLookup::RawGone { replacement }
+                    } else {
+                        FingerprintLookup::Absent
+                    }
+                } else if raw.len() == 1 && raw[0].confirmed_sha256.is_none() {
+                    FingerprintLookup::UniqueRaw { raw: raw[0] }
+                } else if raw
+                    .iter()
+                    .any(|resource| resource.confirmed_sha256.is_some())
+                {
+                    // Confirmed hashes exist but none matched: this size is
+                    // occupied by other RAWs, so this NAS DNG is gone/absent
+                    // from the zone.
+                    FingerprintLookup::RawGone {
+                        replacement: self
+                            .resources
+                            .iter()
+                            .find(|resource| resource.kind == IndexedResourceKind::Heic),
+                    }
+                } else {
+                    FingerprintLookup::Ambiguous { count: raw.len() }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FingerprintLookup<'a> {
+    UniqueRaw {
+        raw: &'a IndexedResource,
+    },
+    Coexistence {
+        raw: &'a IndexedResource,
+        replacement: &'a IndexedResource,
+    },
+    RawGone {
+        replacement: Option<&'a IndexedResource>,
+    },
+    Absent,
+    Ambiguous {
+        count: usize,
+    },
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReresolveError {
+    IncompleteIndex,
+    RawStillPresent,
+    Ambiguous,
+    UnknownAsset,
+    NotEligible,
+}
+
+/// icloudpd collision names: `IMG_1234.DNG` and `IMG_1234-18877997.DNG` share a stem.
+pub fn dng_collision_stem(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with("._") {
+        return None;
+    }
+    let stem = Path::new(name).file_stem()?.to_str()?.to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(|ext| ext.to_ascii_lowercase());
+    if ext.as_deref() != Some("dng") {
+        return Some(stem);
+    }
+    if let Some((prefix, suffix)) = stem.rsplit_once('-')
+        && !suffix.is_empty()
+        && suffix.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return Some(prefix.to_string());
+    }
+    Some(stem)
+}
+
+/// True when `candidate` is a same-stem suffix duplicate of an already tracked DNG.
+pub fn is_same_stem_suffix_dupe(
+    candidate: &Path,
+    tracked_paths: impl IntoIterator<Item = PathBuf>,
+) -> bool {
+    let Some(candidate_stem) = dng_collision_stem(candidate) else {
+        return false;
+    };
+    let candidate_name = candidate
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    tracked_paths.into_iter().any(|tracked| {
+        let tracked_name = tracked
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if tracked_name == candidate_name {
+            return false;
+        }
+        dng_collision_stem(&tracked).as_deref() == Some(candidate_stem.as_str())
+    })
+}
+
+pub fn tracked_raw_paths(manifest: &Manifest) -> Vec<PathBuf> {
+    manifest
+        .records()
+        .values()
+        .map(|record| record.raw_path.clone())
+        .collect()
+}
+
+/// SharedSync deletes may run only after this check passes. Never includes
+/// owner identifiers or session material in the reason string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedDeleteScopeStatus {
+    /// Documented SharedSync setup: database_scope=shared, SharedSync zone, owner bound.
+    VerifiedSharedScope,
+    /// Existing owner-private path, only when the caller already proved ownership
+    /// (owned SharedSync in the private database). Still allowed so a working
+    /// lane is not frozen, but is not the preferred setup.
+    VerifiedOwnedPrivateSharedSync,
+    Blocked,
+}
+
+pub fn verify_shared_delete_destination(
+    zone_name: &str,
+    database_scope: CloudKitDatabaseScope,
+    owner_record_name_present: bool,
+    owned_private_shared_sync: bool,
+) -> SharedDeleteScopeStatus {
+    let shared_zone = zone_name.starts_with("SharedSync-");
+    if !shared_zone {
+        // PrimarySync is not a shared destination; this helper is not a gate for it.
+        return SharedDeleteScopeStatus::Blocked;
+    }
+    if database_scope == CloudKitDatabaseScope::Shared && owner_record_name_present {
+        return SharedDeleteScopeStatus::VerifiedSharedScope;
+    }
+    if owned_private_shared_sync && owner_record_name_present {
+        return SharedDeleteScopeStatus::VerifiedOwnedPrivateSharedSync;
+    }
+    SharedDeleteScopeStatus::Blocked
+}
+
+pub fn shared_delete_blocked(status: SharedDeleteScopeStatus) -> bool {
+    status == SharedDeleteScopeStatus::Blocked
+}
+
+/// What is still in iCloud: every non-deleted asset, including NoAction.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct LeftInIcloudStats {
+    pub total: u64,
+    pub by_state: BTreeMap<String, u64>,
+    pub no_action_incomplete: u64,
+    pub no_action_raw_gone: u64,
+    pub needs_review: u64,
+    pub in_queue: u64,
+}
+
+pub fn left_in_icloud_stats(manifest: &Manifest) -> LeftInIcloudStats {
+    let mut stats = LeftInIcloudStats::default();
+    for record in manifest.records().values() {
+        if record.state == State::Deleted {
+            continue;
+        }
+        stats.total = stats.total.saturating_add(1);
+        *stats
+            .by_state
+            .entry(record.state.as_str().to_string())
+            .or_default() += 1;
+        match record.state {
+            State::NoAction if record.proofs.contains_key(RAW_GONE_PROOF) => {
+                stats.no_action_raw_gone = stats.no_action_raw_gone.saturating_add(1);
+            }
+            State::NoAction => {
+                stats.no_action_incomplete = stats.no_action_incomplete.saturating_add(1);
+            }
+            State::NeedsReview => {
+                stats.needs_review = stats.needs_review.saturating_add(1);
+            }
+            State::NasVerified
+            | State::Converted
+            | State::ConversionVerified
+            | State::UploadVerified
+            | State::DeleteEligible
+            | State::DeleteApproved
+            | State::Discovered
+            | State::Failed => {
+                stats.in_queue = stats.in_queue.saturating_add(1);
+            }
+            State::Deleted => {}
+        }
+    }
+    stats
+}
+
+pub fn readmit_should_pause(free_bytes: u64) -> bool {
+    free_bytes < MIN_FREE_BYTES_FOR_READMIT
+}
+
+/// Bounded set of incomplete NoAction ids that may be re-admitted this pass.
+pub fn select_readmit_batch(manifest: &Manifest, capacity: usize, free_bytes: u64) -> Vec<&str> {
+    if capacity == 0 || readmit_should_pause(free_bytes) {
+        return Vec::new();
+    }
+    let mut selected = Vec::new();
+    for (asset_id, record) in manifest.records() {
+        if selected.len() >= capacity {
+            break;
+        }
+        if no_action_is_incomplete(record) && !recheck_attempts_exhausted(record) {
+            selected.push(asset_id.as_str());
+        }
+    }
+    selected
+}
+
+/// An unknown-outcome delete must be re-queried. This helper never says "resend".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnknownDeleteOutcomeAction {
+    RecordDeleted,
+    StillPresentReverify,
+    StayHeld,
+}
+
+pub fn unknown_delete_follow_up(
+    icloud_still_has_original: Option<bool>,
+) -> UnknownDeleteOutcomeAction {
+    match icloud_still_has_original {
+        Some(false) => UnknownDeleteOutcomeAction::RecordDeleted,
+        Some(true) => UnknownDeleteOutcomeAction::StillPresentReverify,
+        None => UnknownDeleteOutcomeAction::StayHeld,
+    }
+}
+
+/// Whether a re-resolved NoAction/held photo may enter the normal delete path.
+/// The actual delete still needs every typestate check and DeleteAuthorized.
+pub fn may_enter_normal_delete_path(
+    fingerprint: &FingerprintLookup<'_>,
+    all_existing_checks_passed: bool,
+    unknown_delete_outcome: Option<UnknownDeleteOutcomeAction>,
+) -> bool {
+    if !all_existing_checks_passed {
+        return false;
+    }
+    if matches!(
+        unknown_delete_outcome,
+        Some(UnknownDeleteOutcomeAction::StayHeld)
+            | Some(UnknownDeleteOutcomeAction::RecordDeleted)
+    ) {
+        return false;
+    }
+    match fingerprint {
+        FingerprintLookup::UniqueRaw { raw } => raw
+            .confirmed_sha256
+            .as_ref()
+            .is_some_and(|sha| !sha.is_empty()),
+        FingerprintLookup::Coexistence { raw, .. } => raw
+            .confirmed_sha256
+            .as_ref()
+            .is_some_and(|sha| !sha.is_empty()),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::AssetRecord;
+    use serde_json::json;
+
+    fn no_action_record(
+        disposition: &str,
+        records_scanned: u64,
+        raw_resources: u64,
+    ) -> AssetRecord {
+        let mut record = AssetRecord::new("raw-test", "/library/IMG_0001.DNG");
+        record.state = State::NoAction;
+        record.proofs.insert(
+            "nas".to_string(),
+            json!({"sha256": "abc", "size_bytes": 10, "relative_path": "IMG_0001.DNG"}),
+        );
+        record.proofs.insert(
+            "original_asset_resolution".to_string(),
+            json!({
+                "disposition": disposition,
+                "inventory": {"records_scanned": records_scanned, "resolver_version": "v", "sha256": "0".repeat(64)},
+                "observations": {
+                    "date_candidates": if disposition == "no_date_candidate" { 0 } else { 1 },
+                    "raw_resources": raw_resources,
+                    "raw_hash_matches": 0,
+                    "replacement_resource_matches": if disposition == "replacement_present" { 1 } else { 0 }
+                }
+            }),
+        );
+        record
+    }
+
+    #[test]
+    fn empty_scans_are_not_terminal() {
+        let record = no_action_record("no_date_candidate", 0, 0);
+        assert_eq!(
+            incomplete_no_action_reason(&record),
+            Some(IncompleteNoActionReason::EmptyScan)
+        );
+        assert!(no_action_is_incomplete(&record));
+    }
+
+    #[test]
+    fn heic_only_window_is_incomplete() {
+        let record = no_action_record("no_raw_resource", 28, 0);
+        assert_eq!(
+            incomplete_no_action_reason(&record),
+            Some(IncompleteNoActionReason::HeicOnlyWindow)
+        );
+        let replacement = no_action_record("replacement_present", 1607, 0);
+        assert_eq!(
+            incomplete_no_action_reason(&replacement),
+            Some(IncompleteNoActionReason::HeicOnlyWindow)
+        );
+    }
+
+    #[test]
+    fn coexistence_is_incomplete() {
+        let record = no_action_record("coexistence", 2817, 1);
+        assert_eq!(
+            incomplete_no_action_reason(&record),
+            Some(IncompleteNoActionReason::Coexistence)
+        );
+    }
+
+    #[test]
+    fn raw_gone_proof_is_settled() {
+        let mut record = no_action_record("no_raw_resource", 28, 0);
+        record
+            .proofs
+            .insert(RAW_GONE_PROOF.to_string(), json!({"schema_version": 1}));
+        assert_eq!(incomplete_no_action_reason(&record), None);
+    }
+
+    #[test]
+    fn readmit_moves_incomplete_no_action_to_nas_verified() {
+        let mut manifest = Manifest::new();
+        let record = no_action_record("no_date_candidate", 0, 0);
+        manifest.upsert(record);
+        let reason = readmit_incomplete_no_action(&mut manifest, "raw-test", 1).unwrap();
+        assert_eq!(reason, IncompleteNoActionReason::EmptyScan);
+        let record = manifest.get("raw-test").unwrap();
+        assert_eq!(record.state, State::NasVerified);
+        assert_eq!(reresolve_attempts(record), 1);
+        assert!(
+            record
+                .proofs
+                .contains_key("prior_original_asset_resolution")
+        );
+        assert!(!record.proofs.contains_key("original_asset"));
+    }
+
+    #[test]
+    fn readmit_refuses_settled_raw_gone() {
+        let mut manifest = Manifest::new();
+        let mut record = no_action_record("no_raw_resource", 28, 0);
+        record
+            .proofs
+            .insert(RAW_GONE_PROOF.to_string(), json!({"schema_version": 1}));
+        manifest.upsert(record);
+        assert!(readmit_incomplete_no_action(&mut manifest, "raw-test", 1).is_err());
+        assert_eq!(manifest.get("raw-test").unwrap().state, State::NoAction);
+    }
+
+    #[test]
+    fn readmit_stops_after_attempt_cap() {
+        let mut manifest = Manifest::new();
+        let mut record = no_action_record("no_date_candidate", 2, 0);
+        record.proofs.insert(
+            RERESOLVE_ADMISSION_PROOF.to_string(),
+            json!({"attempts": RECHECK_ATTEMPT_CAP, "reason": "no_date_candidate"}),
+        );
+        manifest.upsert(record);
+        assert!(readmit_incomplete_no_action(&mut manifest, "raw-test", 1).is_err());
+        assert_eq!(manifest.get("raw-test").unwrap().state, State::NoAction);
+    }
+
+    fn raw_resource(name: &str, size: u64, sha: Option<&str>) -> IndexedResource {
+        IndexedResource {
+            record_name: name.to_string(),
+            record_change_tag: "tag".to_string(),
+            size_bytes: size,
+            kind: IndexedResourceKind::Raw,
+            confirmed_sha256: sha.map(str::to_string),
+            file_checksum: None,
+        }
+    }
+
+    fn heic_resource(name: &str, size: u64, sha: Option<&str>) -> IndexedResource {
+        IndexedResource {
+            record_name: name.to_string(),
+            record_change_tag: "tag".to_string(),
+            size_bytes: size,
+            kind: IndexedResourceKind::Heic,
+            confirmed_sha256: sha.map(str::to_string),
+            file_checksum: None,
+        }
+    }
+
+    #[test]
+    fn truly_gone_raws_are_marked_not_deleted() {
+        let index =
+            ZoneFingerprintIndex::new_complete(vec![heic_resource("heic-1", 1_000, Some("heic"))]);
+        let mut manifest = Manifest::new();
+        let mut record = no_action_record("no_raw_resource", 28, 0);
+        record.state = State::NasVerified;
+        manifest.upsert(record);
+        mark_raw_gone_after_complete_scan(&mut manifest, "raw-test", &index, "abc", 10, 9).unwrap();
+        let record = manifest.get("raw-test").unwrap();
+        assert_eq!(record.state, State::NoAction);
+        assert!(record.proofs.contains_key(RAW_GONE_PROOF));
+        assert!(!record.proofs.contains_key("delete"));
+        assert!(!record.proofs.contains_key("delete_approval"));
+    }
+
+    #[test]
+    fn incomplete_index_does_not_mark_raw_gone() {
+        let index = ZoneFingerprintIndex::incomplete(vec![]);
+        let mut manifest = Manifest::new();
+        manifest.upsert(no_action_record("no_date_candidate", 0, 0));
+        assert_eq!(
+            mark_raw_gone_after_complete_scan(&mut manifest, "raw-test", &index, "abc", 10, 9),
+            Err(ReresolveError::IncompleteIndex)
+        );
+        assert!(
+            !manifest
+                .get("raw-test")
+                .unwrap()
+                .proofs
+                .contains_key(RAW_GONE_PROOF)
+        );
+    }
+
+    #[test]
+    fn reresolved_photo_enters_delete_path_only_after_full_pass() {
+        let raw = raw_resource("raw-1", 10, Some("abc"));
+        let index = ZoneFingerprintIndex::new_complete(vec![raw.clone()]);
+        let lookup = index.lookup_raw("abc", 10);
+        assert!(!may_enter_normal_delete_path(&lookup, false, None));
+        assert!(may_enter_normal_delete_path(&lookup, true, None));
+        assert!(!may_enter_normal_delete_path(
+            &lookup,
+            true,
+            Some(UnknownDeleteOutcomeAction::StayHeld)
+        ));
+        assert!(!may_enter_normal_delete_path(
+            &lookup,
+            true,
+            Some(UnknownDeleteOutcomeAction::RecordDeleted)
+        ));
+        let gone = ZoneFingerprintIndex::new_complete(vec![heic_resource("h", 1, None)]);
+        assert!(!may_enter_normal_delete_path(
+            &gone.lookup_raw("abc", 10),
+            true,
+            None
+        ));
+    }
+
+    #[test]
+    fn suffix_dupes_are_not_double_converted() {
+        let tracked = vec![
+            PathBuf::from("/library/IMG_1234.DNG"),
+            PathBuf::from("/library/IMG_9999-111.DNG"),
+        ];
+        assert!(is_same_stem_suffix_dupe(
+            Path::new("/library/IMG_1234-18877997.DNG"),
+            tracked.clone()
+        ));
+        assert!(!is_same_stem_suffix_dupe(
+            Path::new("/library/IMG_1234.DNG"),
+            tracked.clone()
+        ));
+        assert!(!is_same_stem_suffix_dupe(
+            Path::new("/library/IMG_5555.DNG"),
+            tracked
+        ));
+    }
+
+    #[test]
+    fn shared_deletes_are_blocked_until_scope_is_verified() {
+        assert!(shared_delete_blocked(verify_shared_delete_destination(
+            "SharedSync-family",
+            CloudKitDatabaseScope::Private,
+            false,
+            false,
+        )));
+        assert_eq!(
+            verify_shared_delete_destination(
+                "SharedSync-family",
+                CloudKitDatabaseScope::Shared,
+                true,
+                false,
+            ),
+            SharedDeleteScopeStatus::VerifiedSharedScope
+        );
+        assert!(!shared_delete_blocked(
+            SharedDeleteScopeStatus::VerifiedSharedScope
+        ));
+        assert_eq!(
+            verify_shared_delete_destination(
+                "SharedSync-family",
+                CloudKitDatabaseScope::Private,
+                true,
+                true,
+            ),
+            SharedDeleteScopeStatus::VerifiedOwnedPrivateSharedSync
+        );
+        assert!(shared_delete_blocked(verify_shared_delete_destination(
+            "PrimarySync",
+            CloudKitDatabaseScope::Private,
+            false,
+            false,
+        )));
+    }
+
+    #[test]
+    fn leftover_stats_include_no_action() {
+        let mut manifest = Manifest::new();
+        manifest.upsert(no_action_record("no_date_candidate", 0, 0));
+        let mut deleted = AssetRecord::new("gone", "/library/IMG_0002.DNG");
+        deleted.state = State::Deleted;
+        manifest.upsert(deleted);
+        let mut queued = AssetRecord::new("q", "/library/IMG_0003.DNG");
+        queued.state = State::NasVerified;
+        manifest.upsert(queued);
+        let stats = left_in_icloud_stats(&manifest);
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.no_action_incomplete, 1);
+        assert_eq!(stats.in_queue, 1);
+        assert_eq!(stats.by_state.get("no_action").copied(), Some(1));
+    }
+
+    #[test]
+    fn unknown_delete_is_never_resent_blindly() {
+        assert_eq!(
+            unknown_delete_follow_up(None),
+            UnknownDeleteOutcomeAction::StayHeld
+        );
+        assert_eq!(
+            unknown_delete_follow_up(Some(false)),
+            UnknownDeleteOutcomeAction::RecordDeleted
+        );
+        assert_eq!(
+            unknown_delete_follow_up(Some(true)),
+            UnknownDeleteOutcomeAction::StillPresentReverify
+        );
+    }
+
+    #[test]
+    fn readmit_pauses_below_disk_floor() {
+        assert!(readmit_should_pause(MIN_FREE_BYTES_FOR_READMIT - 1));
+        assert!(!readmit_should_pause(MIN_FREE_BYTES_FOR_READMIT));
+        let mut manifest = Manifest::new();
+        manifest.upsert(no_action_record("no_date_candidate", 0, 0));
+        assert!(select_readmit_batch(&manifest, 10, MIN_FREE_BYTES_FOR_READMIT - 1).is_empty());
+        assert_eq!(
+            select_readmit_batch(&manifest, 10, MIN_FREE_BYTES_FOR_READMIT).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn incomplete_index_can_resolve_confirmed_hash_but_never_raw_gone() {
+        let mut index = ZoneFingerprintIndex::from_scanned(
+            false,
+            2,
+            vec![raw_resource("asset-1", 100, Some("abc"))],
+        );
+        match index.lookup_raw("abc", 100) {
+            FingerprintLookup::UniqueRaw { raw } => {
+                assert_eq!(raw.record_name, "asset-1");
+            }
+            other => panic!("expected unique confirmed raw, got {other:?}"),
+        }
+        assert_eq!(
+            index.lookup_raw("missing", 100),
+            FingerprintLookup::Incomplete
+        );
+        index.complete = true;
+        assert!(matches!(
+            index.lookup_raw("missing", 100),
+            FingerprintLookup::RawGone { .. }
+        ));
+    }
+}

@@ -17,6 +17,7 @@ pub mod nas_index;
 pub mod operation_hold;
 pub mod proof;
 pub mod reconciliation;
+pub mod reresolve;
 pub mod service;
 pub mod shared_placement;
 #[cfg(target_os = "macos")]

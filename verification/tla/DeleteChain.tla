@@ -28,7 +28,7 @@ Next(c) == CASE c = {}                                   -> "raw"
              [] c = {"raw","heic","readback","mirror"}   -> "zone"
              [] OTHER                                    -> "age"
 
-Phases == {"pipeline", "ready", "inflight", "held", "deleted", "flagged"}
+Phases == {"pipeline", "ready", "inflight", "held", "deleted", "flagged", "settled", "noaction"}
 
 VARIABLES
   st,          \* per-asset phase (persisted)
@@ -228,13 +228,52 @@ HeicVanishes(a) ==
   /\ heicLive' = [heicLive EXCEPT ![a] = FALSE]
   /\ UNCHANGED <<st, chk, icloud, mirror, nasRaw, batch, sent, backoff, retries, counted, wrongSubmit, atDelete, crashes>>
 
-Done == /\ \A a \in Assets : st[a] \in {"deleted", "flagged"}
+
+\* Re-admit an incomplete NoAction record back into the pipeline. Never
+\* deletes. An empty / incomplete scan must not settle or delete.
+ReAdmit(a) ==
+  /\ st[a] = "noaction"
+  /\ retries[a] < MaxRetry
+  /\ st' = [st EXCEPT ![a] = "pipeline"]
+  /\ chk' = [chk EXCEPT ![a] = {}]
+  /\ retries' = [retries EXCEPT ![a] = @ + 1]
+  /\ UNCHANGED <<icloud, heicLive, mirror, nasRaw, batch, sent, backoff, counted, wrongSubmit, atDelete, crashes>>
+
+\* An empty or incomplete fingerprint scan is not terminal.
+EmptyScan(a) ==
+  /\ st[a] = "pipeline"
+  /\ chk[a] = {}
+  /\ st' = [st EXCEPT ![a] = "noaction"]
+  /\ UNCHANGED <<chk, icloud, heicLive, mirror, nasRaw, batch, sent, backoff, retries, counted, wrongSubmit, atDelete, crashes>>
+
+\* A complete fingerprint scan found no RAW in iCloud. Mark settled.
+\* Never submit a delete; if the RAW is already gone we must not send again.
+MarkRawGone(a) ==
+  /\ a \notin Bad
+  /\ st[a] = "noaction"
+  /\ batch[LaneOf[a]] = {}
+  /\ sent[LaneOf[a]] = FALSE
+  /\ icloud' = [icloud EXCEPT ![a] = "deleted"]
+  /\ st' = [st EXCEPT ![a] = "settled"]
+  /\ UNCHANGED <<chk, heicLive, mirror, nasRaw, batch, sent, backoff, retries, counted, wrongSubmit, atDelete, crashes>>
+
+\* Re-check a held photo, up to MaxRetry times; after the cap it stays held.
+RecheckHeld(a) ==
+  /\ st[a] = "flagged"
+  /\ retries[a] < MaxRetry
+  /\ st' = [st EXCEPT ![a] = "pipeline"]
+  /\ chk' = [chk EXCEPT ![a] = {}]
+  /\ retries' = [retries EXCEPT ![a] = @ + 1]
+  /\ UNCHANGED <<icloud, heicLive, mirror, nasRaw, batch, sent, backoff, counted, wrongSubmit, atDelete, crashes>>
+
+Done == /\ \A a \in Assets : st[a] \in {"deleted", "flagged", "settled", "noaction"}
         /\ UNCHANGED vars
 
 NextStep ==
   \/ \E a \in Assets : CheckPass(a) \/ CheckFail(a) \/ TargetedPull(a) \/ CatchUpMirror(a)
                        \/ Reconcile(a) \/ ReconcileLookupFails(a)
                        \/ MirrorVanishes(a) \/ HeicVanishes(a)
+                       \/ ReAdmit(a) \/ EmptyScan(a) \/ MarkRawGone(a) \/ RecheckHeld(a)
   \/ \E l \in Lanes : Resolve(l)
   \/ \E l \in Lanes : \E S \in SUBSET Assets : Coalesce(l, S)
   \/ \E l \in Lanes : \E E \in SUBSET Assets : Send(l, E)
@@ -248,6 +287,7 @@ NextStep ==
 \* for safety, only for liveness (strong fairness on a successful readback).
 Fairness ==
   /\ \A a \in Assets : WF_vars(CheckPass(a)) /\ WF_vars(TargetedPull(a)) /\ SF_vars(Reconcile(a))
+                      /\ WF_vars(ReAdmit(a))
   /\ \A l \in Lanes : WF_vars(EndBackoff(l)) /\ WF_vars(Resolve(l))
                       /\ WF_vars(\E S \in SUBSET Assets : Coalesce(l, S))
                       /\ WF_vars(\E E \in SUBSET Assets : Send(l, E))
@@ -259,12 +299,13 @@ Spec == Init /\ [][NextStep]_vars /\ Fairness
 \* 1. No iCloud delete without the full chain, all of it true at that moment.
 NoDeleteWithoutChain ==
   \A a \in Assets : icloud[a] = "deleted" =>
-     atDelete[a].chain /\ atDelete[a].heic /\ atDelete[a].mirror /\ atDelete[a].raw
+     (st[a] = "settled")
+     \/ (atDelete[a].chain /\ atDelete[a].heic /\ atDelete[a].mirror /\ atDelete[a].raw)
 \* 2. No double delete: never submitted for an original that is already gone.
 NoDoubleDelete == \A a \in Assets : wrongSubmit[a] = 0
 \* 3. No lost asset: the RAW stays on the NAS, and a deleted original always
 \*    had a live HEIC in iCloud and a HEIC on the NAS when it went.
-NoLostAsset == \A a \in Assets : nasRaw[a] /\ (icloud[a] = "deleted" => atDelete[a].heic /\ atDelete[a].mirror)
+NoLostAsset == \A a \in Assets : nasRaw[a] /\ (icloud[a] = "deleted" => (st[a] = "settled" \/ (atDelete[a].heic /\ atDelete[a].mirror)))
 \* 4. Stats count a delete only after a readback confirmed it, and only once.
 CountOnlyConfirmed == \A a \in Assets : counted[a] <= 1 /\ (counted[a] = 1 => icloud[a] = "deleted" /\ st[a] = "deleted")
 \* 5. Never two HEIC copies of one asset on the NAS (targeted pull + catch-up).
@@ -289,5 +330,5 @@ HoldsResolve == \A a \in Assets : (st[a] = "held") ~> (st[a] \in {"deleted", "re
 BadDoesNotBlock == \A a \in Assets \ Bad :
   (st[a] = "pipeline" /\ chk[a] = {}) ~> (chk[a] # {} \/ st[a] # "pipeline")
 \* And a deleted-in-iCloud original is eventually recorded and counted.
-DeletesRecorded == \A a \in Assets : (icloud[a] = "deleted") ~> (st[a] = "deleted" \/ st[a] = "flagged")
+DeletesRecorded == \A a \in Assets : (icloud[a] = "deleted") ~> (st[a] \in {"deleted", "flagged", "settled"})
 =============================================================================

@@ -36,6 +36,9 @@ pub struct ManifestStats {
     pub upload_verified_without_readback: u64,
     pub failure_reason_counts: BTreeMap<String, u64>,
     pub savings: SavingsStats,
+    /// Every non-deleted asset, including no_action. This is what remains in iCloud.
+    pub left_in_icloud: u64,
+    pub left_in_icloud_by_state: BTreeMap<String, u64>,
 }
 
 fn proof_u64(record: &AssetRecord, proof: &str, field: &str) -> Option<u64> {
@@ -116,6 +119,9 @@ pub fn manifest_stats(manifest: &Manifest) -> ManifestStats {
             _ => {}
         }
     }
+    let leftover = crate::reresolve::left_in_icloud_stats(manifest);
+    stats.left_in_icloud = leftover.total;
+    stats.left_in_icloud_by_state = leftover.by_state;
     stats
 }
 

@@ -1271,6 +1271,15 @@ pub struct MonitorStats {
     /// The RAW share of those bytes.
     #[serde(default)]
     pub recently_deleted_purged_raw_bytes: u64,
+    /// Assets still in iCloud (every non-deleted state, including no_action).
+    #[serde(default)]
+    pub left_in_icloud: u64,
+    #[serde(default)]
+    pub left_in_icloud_by_state: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub left_in_icloud_no_action_incomplete: u64,
+    #[serde(default)]
+    pub left_in_icloud_no_action_raw_gone: u64,
 }
 
 /// `main` or `shared`, matching the purge tool's library label.
@@ -1374,6 +1383,10 @@ impl MonitorStats {
         self.needs_review_records = summary.needs_review_records;
         self.failed_records = summary.failed_records;
         self.pending_records = summary.pending_records;
+        self.left_in_icloud = summary.left_in_icloud;
+        self.left_in_icloud_by_state = summary.left_in_icloud_by_state.clone();
+        self.left_in_icloud_no_action_incomplete = summary.left_in_icloud_no_action_incomplete;
+        self.left_in_icloud_no_action_raw_gone = summary.left_in_icloud_no_action_raw_gone;
     }
 }
 
@@ -1411,6 +1424,14 @@ pub struct MonitorScanSummary {
     pub needs_review_records: u64,
     pub failed_records: u64,
     pub pending_records: u64,
+    #[serde(default)]
+    pub left_in_icloud: u64,
+    #[serde(default)]
+    pub left_in_icloud_by_state: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub left_in_icloud_no_action_incomplete: u64,
+    #[serde(default)]
+    pub left_in_icloud_no_action_raw_gone: u64,
 }
 
 pub fn run_monitor_once(
@@ -1526,6 +1547,54 @@ pub fn run_monitor_once(
         started,
         original_asset_resolver_retry_admission_fields(&original_asset_resolver_retry_admission),
     );
+    let mut readmitted = 0_u64;
+    if config.full_lifecycle {
+        let pending = pending_lifecycle_count_for_config(&manifest, config);
+        let capacity = config.max_lifecycle_per_scan.saturating_sub(pending);
+        let free_bytes = available_bytes_at(Path::new("/")).unwrap_or(0);
+        let batch = crate::reresolve::select_readmit_batch(&manifest, capacity, free_bytes)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        for asset_id in &batch {
+            match crate::reresolve::readmit_incomplete_no_action(&mut manifest, asset_id, started) {
+                Ok(reason) => {
+                    readmitted = readmitted.saturating_add(1);
+                    log_monitor_event(
+                        "no_action_readmitted",
+                        started,
+                        json!({
+                            "asset_id": asset_id,
+                            "reason": reason.as_str(),
+                        }),
+                    );
+                }
+                Err(error) => {
+                    log_monitor_event(
+                        "no_action_readmit_skipped",
+                        started,
+                        json!({
+                            "asset_id": asset_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+        if readmitted > 0 {
+            checkpoint_manifest_state(&state_store, &manifest)?;
+        }
+        log_monitor_event(
+            "no_action_readmit_batch",
+            started,
+            json!({
+                "selected": batch.len(),
+                "readmitted": readmitted,
+                "paused_for_disk": crate::reresolve::readmit_should_pause(free_bytes),
+                "lifecycle_capacity": capacity,
+            }),
+        );
+    }
     let mut active_lifecycle_ids = if config.full_lifecycle {
         active_lifecycle_asset_ids_for_config(config, &manifest)
     } else {
@@ -1734,6 +1803,11 @@ pub fn run_monitor_once(
     summary.needs_review_records = metrics.needs_review_records;
     summary.failed_records = metrics.failed_records;
     summary.pending_records = metrics.pending_records;
+    let leftover = crate::reresolve::left_in_icloud_stats(&manifest);
+    summary.left_in_icloud = leftover.total;
+    summary.left_in_icloud_by_state = leftover.by_state.clone();
+    summary.left_in_icloud_no_action_incomplete = leftover.no_action_incomplete;
+    summary.left_in_icloud_no_action_raw_gone = leftover.no_action_raw_gone;
     stats.apply_scan(&summary);
     refresh_purge_totals(&mut stats, config);
     stats.save_atomic(&config.stats_path)?;
@@ -1749,6 +1823,10 @@ pub fn run_monitor_once(
             "uploads_completed": summary.uploads_completed,
             "originals_deleted": summary.originals_deleted,
             "failures": summary.failures,
+            "left_in_icloud": summary.left_in_icloud,
+            "left_in_icloud_by_state": summary.left_in_icloud_by_state,
+            "left_in_icloud_no_action_incomplete": summary.left_in_icloud_no_action_incomplete,
+            "left_in_icloud_no_action_raw_gone": summary.left_in_icloud_no_action_raw_gone,
         }),
     );
 
@@ -1931,6 +2009,8 @@ pub fn render_tui(config: &MonitorConfig, stats: &MonitorStats) -> String {
             "terminal: {terminal_records}  no action: {no_action_records}  ",
             "needs review: {needs_review_records}  pending: {pending_records}  ",
             "failed: {failed_records}\n",
+            "left in iCloud: {left_in_icloud}  incomplete no action: {left_in_icloud_no_action_incomplete}  ",
+            "raw gone: {left_in_icloud_no_action_raw_gone}\n",
             "last scan: {last_scan}  interval: {interval}s  jobs: {jobs}\n",
             "states: {state_counts}\n",
             "last error: {last_error}\n",
@@ -1962,6 +2042,9 @@ pub fn render_tui(config: &MonitorConfig, stats: &MonitorStats) -> String {
         needs_review_records = stats.needs_review_records,
         pending_records = stats.pending_records,
         failed_records = stats.failed_records,
+        left_in_icloud = stats.left_in_icloud,
+        left_in_icloud_no_action_incomplete = stats.left_in_icloud_no_action_incomplete,
+        left_in_icloud_no_action_raw_gone = stats.left_in_icloud_no_action_raw_gone,
         last_scan = stats
             .last_scan_finished_unix_seconds
             .map(|value| value.to_string())
@@ -2436,6 +2519,15 @@ fn discover_monitor_candidates(
             summary.raw_files_seen = summary.raw_files_seen.saturating_add(1);
             let asset_id = monitor_asset_id(context.download_root, &raw_path)?;
             if context.sealed_migration_asset_ids.contains(&asset_id) {
+                summary.skipped_known = summary.skipped_known.saturating_add(1);
+                return Ok(VisitDecision::Continue);
+            }
+            if manifest.records().get(&asset_id).is_none()
+                && crate::reresolve::is_same_stem_suffix_dupe(
+                    &raw_path,
+                    crate::reresolve::tracked_raw_paths(manifest),
+                )
+            {
                 summary.skipped_known = summary.skipped_known.saturating_add(1);
                 return Ok(VisitDecision::Continue);
             }
@@ -6414,6 +6506,235 @@ fn resolve_original_assets(
     )
 }
 
+fn apply_zone_fingerprint_reresolve(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    summary: &mut MonitorScanSummary,
+    session: &crate::upload::CloudKitDeleteSession,
+    client: &mut CloudKitDeleteClient<ReqwestCloudKitDeleteTransport>,
+    target_batches: &mut Vec<Vec<CloudKitOriginalAssetResolveTarget>>,
+) -> Result<(), MonitorError> {
+    if rolling_network_paused() {
+        return Ok(());
+    }
+    let targets: Vec<CloudKitOriginalAssetResolveTarget> =
+        target_batches.iter().flatten().cloned().collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    log_monitor_event(
+        "zone_fingerprint_scan_started",
+        summary.started_unix_seconds,
+        json!({
+            "targets": targets.len(),
+            "start_rank": 0,
+            "page_size": config.cloudkit_page_size,
+            "max_pages": config.cloudkit_max_pages,
+        }),
+    );
+    let started = current_unix_seconds();
+    let scan = match client.scan_zone_fingerprints(
+        session,
+        config.cloudkit_page_size,
+        config.cloudkit_max_pages,
+    ) {
+        Ok(scan) => scan,
+        Err(error) => {
+            let message = error.to_string();
+            record_monitor_failure(summary, message.clone());
+            log_monitor_event(
+                "zone_fingerprint_scan_finished",
+                summary.started_unix_seconds,
+                json!({
+                    "ok": false,
+                    "error": message,
+                    "elapsed_seconds": current_unix_seconds().saturating_sub(started),
+                }),
+            );
+            return Ok(());
+        }
+    };
+    log_monitor_event(
+        "zone_fingerprint_scan_finished",
+        summary.started_unix_seconds,
+        json!({
+            "ok": true,
+            "complete": scan.complete,
+            "zone_busy": scan.zone_busy,
+            "records_scanned": scan.records_scanned,
+            "pages_read": scan.pages_read,
+            "resources": scan.resources.len(),
+            "elapsed_seconds": current_unix_seconds().saturating_sub(started),
+        }),
+    );
+
+    let url_by_key: std::collections::BTreeMap<(String, u64), url::Url> = scan
+        .resources
+        .iter()
+        .filter_map(|resource| {
+            resource
+                .download_url
+                .as_ref()
+                .filter(|_| resource.is_raw)
+                .map(|url| {
+                    (
+                        (resource.record_name.clone(), resource.size_bytes),
+                        url.clone(),
+                    )
+                })
+        })
+        .collect();
+    let raw_counts: std::collections::BTreeMap<String, u32> = scan
+        .resources
+        .iter()
+        .filter(|resource| resource.is_raw)
+        .map(|resource| (resource.record_name.clone(), resource.raw_resource_count))
+        .collect();
+    let mut index = crate::reresolve::ZoneFingerprintIndex::from_scanned(
+        scan.complete,
+        scan.records_scanned,
+        scan.into_index_resources(),
+    );
+
+    let disk_ok = available_bytes_at(Path::new("/")).unwrap_or(0)
+        >= crate::reresolve::MIN_FREE_BYTES_FOR_READMIT;
+    let mut exact = Vec::new();
+    let mut raw_gone = 0_u64;
+    let mut confirms = 0_u64;
+    let mut resolved_ids = std::collections::BTreeSet::new();
+
+    for target in &targets {
+        let lookup = index.lookup_raw(&target.matched_raw_sha256, target.raw_size_bytes);
+        match lookup {
+            crate::reresolve::FingerprintLookup::UniqueRaw { raw }
+            | crate::reresolve::FingerprintLookup::Coexistence { raw, .. } => {
+                let record_name = raw.record_name.clone();
+                let change_tag = raw.record_change_tag.clone();
+                let size_bytes = raw.size_bytes;
+                let already =
+                    raw.confirmed_sha256.as_deref() == Some(target.matched_raw_sha256.as_str());
+                let confirmed = if already {
+                    true
+                } else if !disk_ok {
+                    false
+                } else if let Some(url) = url_by_key.get(&(record_name.clone(), size_bytes)) {
+                    match client.confirm_resource_sha256(session, url, size_bytes) {
+                        Ok(sha) if sha == target.matched_raw_sha256 => {
+                            index.confirm_raw(&record_name, size_bytes, &sha);
+                            confirms = confirms.saturating_add(1);
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !confirmed {
+                    continue;
+                }
+                let proof = OriginalAssetProof {
+                    record_name: record_name.clone(),
+                    record_change_tag: change_tag,
+                    record_type: "CPLAsset".to_string(),
+                    database_scope: session.zone.database_scope,
+                    zone_name: session.zone.zone_name.clone(),
+                    owner_record_name: session.zone.owner_record_name.clone(),
+                    filename: target.filename.clone(),
+                    size_bytes,
+                    matched_raw_sha256: target.matched_raw_sha256.clone(),
+                    raw_resource_count: raw_counts.get(&record_name).copied(),
+                };
+                exact.push((target.clone(), proof));
+                resolved_ids.insert(target.asset_id.clone());
+            }
+            crate::reresolve::FingerprintLookup::RawGone { .. } => {
+                if crate::reresolve::mark_raw_gone_after_complete_scan(
+                    manifest,
+                    &target.asset_id,
+                    &index,
+                    &target.matched_raw_sha256,
+                    target.raw_size_bytes,
+                    current_unix_seconds(),
+                )
+                .is_ok()
+                {
+                    raw_gone = raw_gone.saturating_add(1);
+                    resolved_ids.insert(target.asset_id.clone());
+                }
+            }
+            crate::reresolve::FingerprintLookup::Ambiguous { .. }
+            | crate::reresolve::FingerprintLookup::Incomplete
+            | crate::reresolve::FingerprintLookup::Absent => {}
+        }
+    }
+
+    if !exact.is_empty() {
+        let mut resolutions = std::collections::BTreeMap::new();
+        let mut apply_targets = Vec::new();
+        for (target, proof) in exact {
+            resolutions.insert(
+                target.asset_id.clone(),
+                crate::upload::CloudKitOriginalAssetResolution {
+                    observations: crate::upload::CloudKitOriginalAssetResolveObservations {
+                        date_candidates: 1,
+                        raw_resources: proof.raw_resource_count.unwrap_or(1) as u64,
+                        raw_size_matches: 1,
+                        raw_hash_matches: 1,
+                        ..Default::default()
+                    },
+                    disposition:
+                        crate::upload::CloudKitOriginalAssetResolveDisposition::ExactOriginal {
+                            proof,
+                        },
+                },
+            );
+            apply_targets.push(target);
+        }
+        let outcome = crate::upload::CloudKitOriginalAssetBatchResolveOutcome {
+            resolutions,
+            inventory: Some(crate::upload::CloudKitOriginalAssetInventoryFingerprint {
+                resolver_version: crate::upload::CLOUDKIT_ORIGINAL_ASSET_RESOLVER_VERSION
+                    .to_string(),
+                sha256: index.inventory_sha256(),
+                records_scanned: index.records_scanned,
+            }),
+        };
+        let resolution = record_original_asset_batch_outcome(
+            manifest,
+            &apply_targets,
+            &session.zone,
+            outcome,
+            current_unix_seconds(),
+            summary,
+        )?;
+        if resolution.manifest_changed() {
+            checkpoint_manifest_state(state_store, manifest)?;
+        }
+    } else if raw_gone > 0 {
+        checkpoint_manifest_state(state_store, manifest)?;
+    }
+
+    for batch in target_batches.iter_mut() {
+        batch.retain(|target| !resolved_ids.contains(&target.asset_id));
+    }
+    target_batches.retain(|batch| !batch.is_empty());
+
+    log_monitor_event(
+        "fingerprint_reresolve_applied",
+        summary.started_unix_seconds,
+        json!({
+            "exact_original": resolved_ids.len().saturating_sub(raw_gone as usize),
+            "raw_gone": raw_gone,
+            "confirms": confirms,
+            "remaining_targets": target_batches.iter().map(|batch| batch.len()).sum::<usize>(),
+            "index_complete": index.complete,
+            "paused_for_disk": !disk_ok,
+        }),
+    );
+    Ok(())
+}
+
 fn resolve_original_asset_batches(
     config: &MonitorConfig,
     state_store: &AssetStateStore,
@@ -6436,6 +6757,21 @@ fn resolve_original_asset_batches(
     }
 
     let session = load_lane_cloudkit_session(config)?;
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    let mut target_batches = target_batches;
+    apply_zone_fingerprint_reresolve(
+        config,
+        state_store,
+        manifest,
+        summary,
+        &session,
+        &mut client,
+        &mut target_batches,
+    )?;
+    if target_batches.is_empty() || target_batches.iter().all(|batch| batch.is_empty()) {
+        return Ok(());
+    }
     let run_parallel = max_batches.is_some_and(|limit| limit > 1) && target_batches.len() > 1;
     if run_parallel {
         return resolve_original_asset_batches_parallel(
@@ -6448,9 +6784,6 @@ fn resolve_original_asset_batches(
             max_batches,
         );
     }
-
-    let transport = ReqwestCloudKitDeleteTransport::new()?;
-    let mut client = CloudKitDeleteClient::new(transport);
     for targets in target_batches {
         let asset_ids = targets
             .iter()
@@ -8820,6 +9153,33 @@ where
         zone_name: zone_name.clone(),
         owner_record_name: first_request.owner_record_name.clone(),
     };
+    if zone_name.starts_with("SharedSync-") {
+        let status = crate::reresolve::verify_shared_delete_destination(
+            &zone_name,
+            database_scope,
+            first_request
+                .owner_record_name
+                .as_ref()
+                .is_some_and(|name| !name.trim().is_empty()),
+            crate::upload::owned_shared_sync_in_private_scope(&destination_session.zone),
+        );
+        if crate::reresolve::shared_delete_blocked(status) {
+            log_monitor_event(
+                "shared_delete_blocked_unverified_scope",
+                summary.started_unix_seconds,
+                json!({
+                    "asset_ids": all_asset_ids,
+                    "database_scope": database_scope.as_str(),
+                    "shared_zone": true,
+                    "owner_binding_present": first_request
+                        .owner_record_name
+                        .as_ref()
+                        .is_some_and(|name| !name.trim().is_empty()),
+                }),
+            );
+            return DeleteSubmissionResult::default();
+        }
+    }
     let mut validation_failed = false;
     for item in &items {
         if let Err(error) = item
@@ -9424,13 +9784,15 @@ fn prepare_delete_item_snapshot(
     mut snapshot: Manifest,
     asset_id: &str,
 ) -> Result<DeletePreparationOutcome, MonitorError> {
-    let (prepared, changed) = prepare_delete_item_with_policy(
+    let mut changed = maybe_clear_failures_by_recheck(&mut snapshot, asset_id)?;
+    let (prepared, prepared_changed) = prepare_delete_item_with_policy(
         delete_operator,
         approved,
         auto_approve,
         &mut snapshot,
         asset_id,
     )?;
+    changed = changed || prepared_changed;
     let checkpoint_record = if changed {
         Some(snapshot.get(asset_id)?.clone())
     } else {
@@ -9480,6 +9842,7 @@ fn auto_approval_block_reason_with(
     }
     if !record.failures.is_empty()
         && !crate::workflow::failures_cleared_by_held_delete_release(record)
+        && !crate::reresolve::failures_cleared_by_recheck(record)
     {
         return Some("failure_history");
     }
@@ -9531,6 +9894,55 @@ fn auto_approval_block_reason_with(
         return Some("raw_resources_not_all_hashed");
     }
     None
+}
+
+fn maybe_clear_failures_by_recheck(
+    manifest: &mut Manifest,
+    asset_id: &str,
+) -> Result<bool, MonitorError> {
+    let record = manifest.get(asset_id)?;
+    if crate::reresolve::failures_cleared_by_recheck(record)
+        || crate::reresolve::recheck_attempts_exhausted(record)
+    {
+        return Ok(false);
+    }
+    if auto_approval_block_reason(manifest, asset_id) != Some("failure_history") {
+        return Ok(false);
+    }
+    let nas = record.proofs.get("nas");
+    let nas_path = nas
+        .and_then(|proof| proof.get("canonical_path"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let nas_sha = nas
+        .and_then(|proof| proof.get("sha256"))
+        .and_then(Value::as_str);
+    let original_sha = record
+        .proofs
+        .get("original_asset")
+        .and_then(|proof| proof.get("matched_raw_sha256"))
+        .and_then(Value::as_str);
+    let (Some(path), Some(nas_sha), Some(original_sha)) = (nas_path, nas_sha, original_sha) else {
+        return Ok(false);
+    };
+    if nas_sha != original_sha {
+        return Ok(false);
+    }
+    let Ok(live_sha) = hash_file_sha256(&path) else {
+        return Ok(false);
+    };
+    if live_sha != nas_sha {
+        return Ok(false);
+    }
+    let now = current_unix_seconds();
+    crate::reresolve::bump_recheck_attempt(manifest, asset_id, "failure_history", now)?;
+    crate::reresolve::record_failures_cleared_by_recheck(manifest, asset_id, now)?;
+    log_monitor_event(
+        "failures_cleared_by_recheck",
+        now,
+        json!({"asset_id": asset_id, "reason_code": "failure_history"}),
+    );
+    Ok(true)
 }
 
 fn prepare_delete_item_with_policy(
@@ -14180,14 +14592,64 @@ fn hold_single_asset_for_review(
     Ok(())
 }
 
+fn date_window_inconclusive_for_reresolve(
+    disposition: &crate::upload::CloudKitOriginalAssetResolveDisposition,
+) -> bool {
+    use crate::upload::CloudKitOriginalAssetResolveDisposition as D;
+    matches!(
+        disposition,
+        D::NoDateCandidate
+            | D::NoRawResource
+            | D::ReplacementPresent { .. }
+            | D::Coexistence { .. }
+    )
+}
+
 fn record_original_asset_batch_outcome(
     manifest: &mut Manifest,
     targets: &[CloudKitOriginalAssetResolveTarget],
     destination: &CloudKitLibraryDestination,
-    outcome: CloudKitOriginalAssetBatchResolveOutcome,
+    mut outcome: CloudKitOriginalAssetBatchResolveOutcome,
     observed_at_unix_seconds: u64,
     summary: &mut MonitorScanSummary,
 ) -> Result<OriginalAssetResolutionMonitorSummary, MonitorError> {
+    let reresolve_deferred: Vec<String> = targets
+        .iter()
+        .filter_map(|target| {
+            let record = manifest.get(&target.asset_id).ok()?;
+            if !record
+                .proofs
+                .contains_key(crate::reresolve::RERESOLVE_ADMISSION_PROOF)
+            {
+                return None;
+            }
+            let disposition = outcome.resolutions.get(&target.asset_id)?;
+            date_window_inconclusive_for_reresolve(&disposition.disposition)
+                .then(|| target.asset_id.clone())
+        })
+        .collect();
+    if !reresolve_deferred.is_empty() {
+        for asset_id in &reresolve_deferred {
+            outcome.resolutions.remove(asset_id);
+        }
+        log_monitor_event(
+            "reresolve_date_window_deferred",
+            summary.started_unix_seconds,
+            json!({ "deferred": reresolve_deferred.len() }),
+        );
+    }
+    let targets: Vec<CloudKitOriginalAssetResolveTarget> = targets
+        .iter()
+        .filter(|target| !reresolve_deferred.iter().any(|id| id == &target.asset_id))
+        .cloned()
+        .collect();
+    let targets = targets.as_slice();
+    if targets.is_empty() {
+        return Ok(OriginalAssetResolutionMonitorSummary {
+            deferred: reresolve_deferred.len() as u64,
+            ..Default::default()
+        });
+    }
     let has_incomplete_transient = outcome.resolutions.values().any(|resolution| {
         matches!(
             resolution.disposition,
