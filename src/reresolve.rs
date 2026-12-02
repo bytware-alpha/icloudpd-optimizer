@@ -162,13 +162,13 @@ pub fn readmit_incomplete_no_action(
     }
     let attempts = reresolve_attempts(record).saturating_add(1);
     let prior = record.proofs.get("original_asset_resolution").cloned();
-    let updated_at = record.updated_at.clone();
     let record = manifest
         .records_mut_for_reresolve(asset_id)
         .ok_or_else(|| ManifestError::UnknownAsset {
             asset_id: asset_id.to_string(),
         })?;
     record.state = State::NasVerified;
+    record.updated_at = crate::manifest::current_timestamp();
     if let Some(prior) = prior {
         record
             .proofs
@@ -186,7 +186,6 @@ pub fn readmit_incomplete_no_action(
             "admitted_at_unix_seconds": now_unix_seconds,
         }),
     );
-    let _ = updated_at;
     Ok(reason)
 }
 
@@ -252,6 +251,7 @@ fn mark_raw_gone_record(
         .records_mut_for_reresolve(asset_id)
         .ok_or(ReresolveError::UnknownAsset)?;
     record.state = State::NoAction;
+    record.updated_at = crate::manifest::current_timestamp();
     record.proofs.insert(
         RAW_GONE_PROOF.to_string(),
         json!({
@@ -286,6 +286,7 @@ pub fn record_failures_cleared_by_recheck(
         .ok_or_else(|| ManifestError::UnknownAsset {
             asset_id: asset_id.to_string(),
         })?;
+    record.updated_at = crate::manifest::current_timestamp();
     record.proofs.insert(
         FAILURES_CLEARED_BY_RECHECK_PROOF.to_string(),
         json!({
@@ -312,6 +313,7 @@ pub fn bump_recheck_attempt(
         .ok_or_else(|| ManifestError::UnknownAsset {
             asset_id: asset_id.to_string(),
         })?;
+    record.updated_at = crate::manifest::current_timestamp();
     record.proofs.insert(
         RECHECK_PROOF.to_string(),
         json!({
@@ -677,14 +679,19 @@ pub fn readmit_should_pause(free_bytes: u64) -> bool {
     free_bytes < MIN_FREE_BYTES_FOR_READMIT
 }
 
+/// Hard cap so a quiet lane does not re-admit its entire leftover lifecycle
+/// budget in one pass (main's budget is 400). Leftover capacity still applies.
+pub const MAX_READMIT_PER_SCAN: usize = 32;
+
 /// Bounded set of incomplete NoAction ids that may be re-admitted this pass.
 pub fn select_readmit_batch(manifest: &Manifest, capacity: usize, free_bytes: u64) -> Vec<&str> {
     if capacity == 0 || readmit_should_pause(free_bytes) {
         return Vec::new();
     }
+    let limit = capacity.min(MAX_READMIT_PER_SCAN);
     let mut selected = Vec::new();
     for (asset_id, record) in manifest.records() {
-        if selected.len() >= capacity {
+        if selected.len() >= limit {
             break;
         }
         if no_action_is_incomplete(record) && !recheck_attempts_exhausted(record) {
@@ -820,12 +827,19 @@ mod tests {
     #[test]
     fn readmit_moves_incomplete_no_action_to_nas_verified() {
         let mut manifest = Manifest::new();
-        let record = no_action_record("no_date_candidate", 0, 0);
+        let mut record = no_action_record("no_date_candidate", 0, 0);
+        record.updated_at = "1.000000000Z".to_string();
+        let original_updated_at = record.updated_at.clone();
         manifest.upsert(record);
         let reason = readmit_incomplete_no_action(&mut manifest, "raw-test", 1).unwrap();
         assert_eq!(reason, IncompleteNoActionReason::EmptyScan);
         let record = manifest.get("raw-test").unwrap();
         assert_eq!(record.state, State::NasVerified);
+        assert_ne!(
+            record.updated_at, original_updated_at,
+            "readmit must stamp a newer updated_at so the durable CAS accepts the write"
+        );
+        assert!(record.updated_at > original_updated_at);
         assert_eq!(reresolve_attempts(record), 1);
         assert!(
             record
@@ -1041,6 +1055,21 @@ mod tests {
         assert_eq!(
             select_readmit_batch(&manifest, 10, MIN_FREE_BYTES_FOR_READMIT).len(),
             1
+        );
+    }
+
+    #[test]
+    fn readmit_batch_is_capped_below_lifecycle_capacity() {
+        let mut manifest = Manifest::new();
+        for index in 0..(MAX_READMIT_PER_SCAN + 8) {
+            let mut record = no_action_record("no_date_candidate", 0, 0);
+            record.asset_id = format!("raw-{index:04}");
+            record.raw_path = format!("/nas/{index}.dng").into();
+            manifest.upsert(record);
+        }
+        assert_eq!(
+            select_readmit_batch(&manifest, 400, MIN_FREE_BYTES_FOR_READMIT).len(),
+            MAX_READMIT_PER_SCAN
         );
     }
 
