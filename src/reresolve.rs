@@ -182,6 +182,10 @@ pub fn readmit_incomplete_no_action(
             .proofs
             .insert("prior_original_asset_resolution".to_string(), prior);
     }
+    // Archived above; the readmitted photo is resolved afresh. Leaving the
+    // NoAction-shaped proof on a NasVerified record makes every later batch
+    // reject it as malformed during duplicate detection.
+    record.proofs.remove("original_asset_resolution");
     record.proofs.remove("original_asset");
     record.proofs.remove("delete_eligibility");
     record.proofs.remove("delete_approval");
@@ -195,6 +199,47 @@ pub fn readmit_incomplete_no_action(
         }),
     );
     Ok(reason)
+}
+
+/// Readmitted photos from builds before the fix above still carry a copy of
+/// the archived resolution proof. Remove that copy only when it is byte-equal
+/// to `prior_original_asset_resolution` on a readmitted `NasVerified` record
+/// that holds no original-asset or delete proofs. The archived copy is kept,
+/// nothing is deleted, and the photo is simply resolved again from scratch.
+pub fn repair_stale_readmit_resolution(manifest: &mut Manifest) -> Vec<String> {
+    let stale: Vec<String> = manifest
+        .records()
+        .values()
+        .filter(|record| stale_readmit_resolution(record))
+        .map(|record| record.asset_id.clone())
+        .collect();
+    for asset_id in &stale {
+        if let Some(record) = manifest.records_mut_for_reresolve(asset_id) {
+            record.proofs.remove("original_asset_resolution");
+            record.updated_at = crate::manifest::current_timestamp();
+        }
+    }
+    stale
+}
+
+fn stale_readmit_resolution(record: &AssetRecord) -> bool {
+    record.state == State::NasVerified
+        && record.proofs.contains_key(RERESOLVE_ADMISSION_PROOF)
+        && record
+            .proofs
+            .get("original_asset_resolution")
+            .is_some_and(|current| {
+                record.proofs.get("prior_original_asset_resolution") == Some(current)
+            })
+        && ![
+            "original_asset",
+            "delete_eligibility",
+            "delete_approval",
+            "delete",
+            "uploaded_heic_delete",
+        ]
+        .iter()
+        .any(|key| record.proofs.contains_key(*key))
 }
 
 /// Mark a NoAction (or just-resolved) asset as already optimized after a
@@ -1151,6 +1196,67 @@ mod tests {
                 .contains_key("prior_original_asset_resolution")
         );
         assert!(!record.proofs.contains_key("original_asset"));
+        assert!(
+            !record.proofs.contains_key("original_asset_resolution"),
+            "the archived resolution must not stay on the readmitted record"
+        );
+    }
+
+    #[test]
+    fn repair_removes_only_the_exact_stale_copy_on_readmitted_records() {
+        let mut manifest = Manifest::new();
+        let resolution = json!({"schema_version": 1, "disposition": "no_action"});
+        let readmitted = |id: &str| {
+            let mut record =
+                AssetRecord::new(id.to_string(), PathBuf::from(format!("/n/{id}.DNG")));
+            record.state = State::NasVerified;
+            record.updated_at = "1.000000000Z".to_string();
+            record.proofs.insert(
+                RERESOLVE_ADMISSION_PROOF.to_string(),
+                json!({"schema_version": 1}),
+            );
+            record
+                .proofs
+                .insert("original_asset_resolution".to_string(), resolution.clone());
+            record.proofs.insert(
+                "prior_original_asset_resolution".to_string(),
+                resolution.clone(),
+            );
+            record
+        };
+        manifest.upsert(readmitted("raw-stale"));
+        let mut differs = readmitted("raw-differs");
+        differs.proofs.insert(
+            "original_asset_resolution".to_string(),
+            json!({"schema_version": 1, "disposition": "exact_original"}),
+        );
+        manifest.upsert(differs);
+        let mut deleting = readmitted("raw-deleting");
+        deleting
+            .proofs
+            .insert("delete_eligibility".to_string(), json!({}));
+        manifest.upsert(deleting);
+        let mut no_action = readmitted("raw-no-action");
+        no_action.state = State::NoAction;
+        manifest.upsert(no_action);
+
+        let repaired = repair_stale_readmit_resolution(&mut manifest);
+        assert_eq!(repaired, vec!["raw-stale".to_string()]);
+        let fixed = manifest.get("raw-stale").unwrap();
+        assert!(!fixed.proofs.contains_key("original_asset_resolution"));
+        assert!(fixed.proofs.contains_key("prior_original_asset_resolution"));
+        assert!(fixed.updated_at.as_str() > "1.000000000Z");
+        for untouched in ["raw-differs", "raw-deleting", "raw-no-action"] {
+            assert!(
+                manifest
+                    .get(untouched)
+                    .unwrap()
+                    .proofs
+                    .contains_key("original_asset_resolution"),
+                "{untouched} must be left alone"
+            );
+        }
+        assert!(repair_stale_readmit_resolution(&mut manifest).is_empty());
     }
 
     #[test]

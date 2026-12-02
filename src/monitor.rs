@@ -507,6 +507,7 @@ fn note_provider_auth_rejection(message: &str) {
     if provider_throttle_text(message) {
         NETWORK_THROTTLES.fetch_add(1, Ordering::Relaxed);
     }
+    crate::conflict_backoff::note_error_text(message);
 }
 
 /// CloudKit maps QUOTA_EXCEEDED to HTTP 413. Retrying cannot succeed until
@@ -719,6 +720,18 @@ pub struct MonitorConfig {
     /// Upper bound on concurrent Apple network stages. Defaults to 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_concurrency: Option<usize>,
+    /// Shape network steps and delete batches by the rolling CloudKit
+    /// 409 / OP_LOCK rate (fewer concurrent steps plus jitter while hot).
+    #[serde(default)]
+    pub conflict_backoff: bool,
+    /// Publish this lane's idle/busy status here after every scan so another
+    /// lane can borrow its network budget while it has no work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_budget_publish_path: Option<PathBuf>,
+    /// Borrow network slots from the lane that publishes here, only while
+    /// that lane is idle and this lane's conflict window is cool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_budget_borrow_path: Option<PathBuf>,
     /// Read each uploaded HEIC back from iCloud inside its own per-asset
     /// worker once upload and mirror proofs exist. Defaults to true. A
     /// readback is required before any delete can be approved.
@@ -873,6 +886,9 @@ impl MonitorConfig {
             library: None,
             delete_approval_path: None,
             network_concurrency: None,
+            conflict_backoff: false,
+            lane_budget_publish_path: None,
+            lane_budget_borrow_path: None,
             rolling_remote_readback: true,
             mirror_root: None,
             delete_operator: default_delete_operator(),
@@ -1549,6 +1565,15 @@ pub fn run_monitor_once(
     );
     let mut readmitted = 0_u64;
     if config.full_lifecycle {
+        let repaired = crate::reresolve::repair_stale_readmit_resolution(&mut manifest);
+        if !repaired.is_empty() {
+            checkpoint_manifest_state(&state_store, &manifest)?;
+            log_monitor_event(
+                "stale_readmit_resolution_repaired",
+                started,
+                json!({"repaired": repaired.len(), "asset_ids": repaired}),
+            );
+        }
         ensure_no_action_fingerprint_classification(
             config,
             &state_store,
@@ -3025,12 +3050,15 @@ where
     let cpu_stage_jobs = rolling_lifecycle_cpu_stage_jobs(config, available_parallelism);
     let convert_stage_jobs = rolling_lifecycle_convert_stage_jobs(config, cpu_stage_jobs);
     let mirror_stage_jobs = rolling_lifecycle_mirror_stage_jobs(config);
-    let stage_permits = Arc::new(RollingStagePermits::new(
-        cpu_stage_jobs,
-        convert_stage_jobs,
-        mirror_stage_jobs,
-        network_concurrency(config),
-    ));
+    let stage_permits = Arc::new(
+        RollingStagePermits::new(
+            cpu_stage_jobs,
+            convert_stage_jobs,
+            mirror_stage_jobs,
+            network_concurrency(config),
+        )
+        .with_network_controls(config),
+    );
     let conversion_reservations = Arc::new(RollingConversionReservations::new(resolver_asset_ids));
     let queue = Arc::new(Mutex::new(
         worker_asset_ids.iter().cloned().collect::<VecDeque<_>>(),
@@ -3398,7 +3426,21 @@ struct RollingStagePermits {
     mirror_stage_slots: usize,
     state: Mutex<RollingStagePermitState>,
     available: Condvar,
+    controls: NetworkBudgetControls,
 }
+
+/// Lane-level network shaping: conflict backoff and borrowed idle-lane slots.
+/// Off by default (tests and lanes without `conflict_backoff`).
+#[derive(Clone, Debug, Default)]
+struct NetworkBudgetControls {
+    conflict_backoff: bool,
+    own_slots: usize,
+    borrow_path: Option<PathBuf>,
+}
+
+/// Ceiling for a lane's network slots including borrowed ones.
+const MAX_BORROWED_NETWORK_CONCURRENCY: usize = 12;
+const LANE_BORROW_REFRESH: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct RollingStagePermitState {
@@ -3413,6 +3455,10 @@ struct RollingStagePermitState {
     network_throttles_seen: u64,
     network_clean_releases: usize,
     waiting_cpu_only_slots: usize,
+    /// Conflict/borrow-shaped cap; `None` until controls are enabled.
+    network_cap: Option<usize>,
+    borrowed_cache: Option<(Instant, usize)>,
+    last_logged_budget: Option<(usize, &'static str, usize)>,
 }
 
 impl RollingStagePermits {
@@ -3440,8 +3486,80 @@ impl RollingStagePermits {
                 network_throttles_seen: NETWORK_THROTTLES.load(Ordering::Relaxed),
                 network_clean_releases: 0,
                 waiting_cpu_only_slots: 0,
+                network_cap: None,
+                borrowed_cache: None,
+                last_logged_budget: None,
             }),
             available: Condvar::new(),
+            controls: NetworkBudgetControls::default(),
+        }
+    }
+
+    fn with_network_controls(mut self, config: &MonitorConfig) -> Self {
+        if config.conflict_backoff || config.lane_budget_borrow_path.is_some() {
+            self.controls = NetworkBudgetControls {
+                conflict_backoff: config.conflict_backoff,
+                own_slots: network_concurrency(config),
+                borrow_path: config.lane_budget_borrow_path.clone(),
+            };
+        }
+        self
+    }
+
+    fn controls_enabled(&self) -> bool {
+        self.controls.conflict_backoff || self.controls.borrow_path.is_some()
+    }
+
+    /// Recompute the shaped cap (cheap; the borrow file is re-read at most
+    /// every 30 s). Logs only when the cap, level or lent slots change.
+    fn refresh_network_cap(&self, state: &mut RollingStagePermitState) {
+        if !self.controls_enabled() {
+            return;
+        }
+        let borrowed = match (&self.controls.borrow_path, state.borrowed_cache) {
+            (None, _) => 0,
+            (Some(_), Some((at, slots))) if at.elapsed() < LANE_BORROW_REFRESH => slots,
+            (Some(path), _) => {
+                let slots = crate::lane_budget::borrowable_slots(
+                    crate::lane_budget::read_status(path).as_ref(),
+                    current_unix_seconds(),
+                );
+                state.borrowed_cache = Some((Instant::now(), slots));
+                slots
+            }
+        };
+        let (level, conflicts, samples) = if self.controls.conflict_backoff {
+            crate::conflict_backoff::snapshot()
+        } else {
+            (crate::conflict_backoff::ConflictLevel::Cool, 0, 0)
+        };
+        let cap = crate::conflict_backoff::effective_network_cap(
+            self.controls.own_slots,
+            borrowed,
+            level,
+            MAX_BORROWED_NETWORK_CONCURRENCY,
+        );
+        state.network_cap = Some(cap);
+        // Additive regrowth may climb to the shaped cap (borrowed slots).
+        state.network_max = state.network_max.max(cap);
+        if state.network_limit > cap {
+            state.network_limit = cap;
+        }
+        let key = (cap, level.as_str(), borrowed);
+        if state.last_logged_budget != Some(key) {
+            state.last_logged_budget = Some(key);
+            log_monitor_event(
+                "network_budget_changed",
+                current_unix_seconds(),
+                json!({
+                    "cap": cap,
+                    "own_slots": self.controls.own_slots,
+                    "borrowed_slots": borrowed,
+                    "conflict_level": level.as_str(),
+                    "window_conflicts": conflicts,
+                    "window_samples": samples,
+                }),
+            );
         }
     }
 
@@ -3542,22 +3660,39 @@ impl RollingStagePermits {
     }
 
     fn acquire_network_slot(&self) -> Result<(), MonitorError> {
+        if self.controls.conflict_backoff {
+            // Jittered start while CloudKit is conflict-hot; zero when cool.
+            crate::conflict_backoff::pace();
+        }
         let mut state = self.state.lock().map_err(|_| MonitorError::CommandFailed {
             program: "icloudpd-optimizer",
             message: "rolling lifecycle permit lock poisoned".to_string(),
         })?;
         loop {
             state.observe_network_throttles();
-            if state.network_in_flight < state.network_limit {
+            self.refresh_network_cap(&mut state);
+            let allowed = state
+                .network_cap
+                .map_or(state.network_limit, |cap| state.network_limit.min(cap));
+            if state.network_in_flight < allowed {
                 break;
             }
-            state = self
-                .available
-                .wait(state)
-                .map_err(|_| MonitorError::CommandFailed {
-                    program: "icloudpd-optimizer",
-                    message: "rolling lifecycle permit wait failed".to_string(),
-                })?;
+            state = if self.controls_enabled() {
+                self.available
+                    .wait_timeout(state, Duration::from_secs(5))
+                    .map(|(state, _)| state)
+                    .map_err(|_| MonitorError::CommandFailed {
+                        program: "icloudpd-optimizer",
+                        message: "rolling lifecycle permit wait failed".to_string(),
+                    })?
+            } else {
+                self.available
+                    .wait(state)
+                    .map_err(|_| MonitorError::CommandFailed {
+                        program: "icloudpd-optimizer",
+                        message: "rolling lifecycle permit wait failed".to_string(),
+                    })?
+            };
         }
         state.network_in_flight += 1;
         Ok(())
@@ -4549,6 +4684,9 @@ pub(crate) fn run_rolling_asset_remote_readback_with<
                     "mode": "rolling_asset_queue",
                 }),
             );
+            if committed {
+                crate::conflict_backoff::note_outcome(false);
+            }
             Ok(if committed {
                 RollingAssetStepOutcome::completed()
             } else {
@@ -5526,6 +5664,9 @@ where
             });
             append_upload_timing_fields(&mut fields, timings.as_ref());
             log_monitor_event("upload_finished", scan_started, fields);
+            if uploaded {
+                crate::conflict_backoff::note_outcome(false);
+            }
             Ok(if uploaded {
                 RollingAssetStepOutcome::completed()
             } else {
@@ -7601,6 +7742,7 @@ fn upload_verified_heics(
                         Ok(_) => {}
                         Err(error) => {
                             let message = error.to_string();
+                            crate::conflict_backoff::note_error_text(&message);
                             log_monitor_event(
                                 "upload_finished",
                                 summary.started_unix_seconds,
@@ -8477,6 +8619,19 @@ where
     if asset_ids.is_empty() {
         return Ok(());
     }
+    if config.conflict_backoff {
+        // Jittered start while CloudKit is conflict-hot, before any
+        // preparation, so every live check still runs fresh afterwards.
+        // Pacing never re-sends or skips a delete; it only waits.
+        let waited = crate::conflict_backoff::pace();
+        if !waited.is_zero() {
+            log_monitor_event(
+                "delete_batch_paced",
+                summary.started_unix_seconds,
+                json!({"waited_millis": waited.as_millis() as u64}),
+            );
+        }
+    }
     let window_size = delete_submission_window_size(config, asset_ids.len());
     log_monitor_event(
         "delete_batch_started",
@@ -8737,6 +8892,19 @@ where
     summary.originals_deleted = summary.originals_deleted.saturating_add(recorded);
     summary.deleted_raw_bytes = summary.deleted_raw_bytes.saturating_add(deleted_raw_bytes);
     summary.bytes_saved = summary.bytes_saved.saturating_add(bytes_saved);
+    if config.conflict_backoff {
+        if recorded > 0 {
+            crate::conflict_backoff::note_outcome(false);
+        }
+        if attempted_deletes > recorded
+            && summary
+                .last_error
+                .as_deref()
+                .is_some_and(crate::conflict_backoff::is_conflict_text)
+        {
+            crate::conflict_backoff::note_outcome(true);
+        }
+    }
     let total_wall_time_millis = total_started.elapsed().as_millis() as u64;
     log_monitor_event(
         "delete_batch_finished",
@@ -10783,6 +10951,41 @@ fn log_nas_index_status(
             "records_conflict": counts.conflict,
             "records_with_other_exact_copies": counts.with_other_exact_copies,
             "seeded_from_proofs": counts.seeded_from_proofs,
+        }),
+    );
+}
+
+/// After each scan, publish whether this lane is idle so another lane can
+/// borrow its network budget. `summary` is `None` for a failed scan. Errors
+/// writing the status are logged and never fail the lane.
+pub fn publish_lane_budget(
+    config: &MonitorConfig,
+    summary: Option<&MonitorScanSummary>,
+    idle_scans: &mut u32,
+) {
+    let Some(path) = config.lane_budget_publish_path.as_ref() else {
+        return;
+    };
+    let progress = summary.map(|summary| crate::lane_budget::ScanProgress {
+        candidates_verified: summary.candidates_verified,
+        originals_resolved: summary.originals_resolved,
+        conversions_completed: summary.conversions_completed,
+        uploads_completed: summary.uploads_completed,
+        remote_readbacks_verified: summary.remote_readbacks_verified,
+        originals_deleted: summary.originals_deleted,
+    });
+    *idle_scans = crate::lane_budget::next_idle_scans(*idle_scans, progress);
+    let now = current_unix_seconds();
+    let status = crate::lane_budget::status_for(*idle_scans, network_concurrency(config), now);
+    let result = crate::lane_budget::publish(path, &status);
+    log_monitor_event(
+        "lane_budget_published",
+        now,
+        json!({
+            "idle": status.idle,
+            "idle_scans": status.idle_scans,
+            "lendable_network_slots": status.lendable_network_slots,
+            "error": result.err().map(|error| error.to_string()),
         }),
     );
 }
@@ -15603,6 +15806,87 @@ mod tests {
             .filter_map(|asset_id| original_record_name(manifest, asset_id))
             .collect();
         prepare_delete_item("batch-test", &approved, manifest, asset_id)
+    }
+
+    #[test]
+    fn borrowed_idle_lane_slots_raise_the_network_cap_and_lapse_when_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("lane-budget/main.json");
+        let mut config = MonitorConfig::new(dir.path(), dir.path().join("m.json"), dir.path());
+        config.network_concurrency = Some(2);
+        config.lane_budget_borrow_path = Some(status_path.clone());
+        crate::lane_budget::publish(
+            &status_path,
+            &crate::lane_budget::status_for(
+                crate::lane_budget::IDLE_SCANS_REQUIRED,
+                3,
+                current_unix_seconds(),
+            ),
+        )
+        .unwrap();
+        let permits = RollingStagePermits::new(1, 1, 1, network_concurrency(&config))
+            .with_network_controls(&config);
+        {
+            let mut state = permits.state.lock().unwrap();
+            permits.refresh_network_cap(&mut state);
+            assert_eq!(state.network_cap, Some(5));
+            assert_eq!(state.network_limit, 2, "borrowed slots ramp in additively");
+        }
+        // Lender goes busy: after the cache refresh the cap falls back to own.
+        crate::lane_budget::publish(
+            &status_path,
+            &crate::lane_budget::status_for(0, 3, current_unix_seconds()),
+        )
+        .unwrap();
+        {
+            let mut state = permits.state.lock().unwrap();
+            state.borrowed_cache = None;
+            state.network_limit = 5;
+            permits.refresh_network_cap(&mut state);
+            assert_eq!(state.network_cap, Some(2));
+            assert_eq!(
+                state.network_limit, 2,
+                "limit is clamped to the new cap at once"
+            );
+        }
+    }
+
+    #[test]
+    fn network_controls_are_off_unless_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = MonitorConfig::new(dir.path(), dir.path().join("m.json"), dir.path());
+        let permits = RollingStagePermits::new(1, 1, 1, 4).with_network_controls(&config);
+        assert!(!permits.controls_enabled());
+        let mut state = permits.state.lock().unwrap();
+        permits.refresh_network_cap(&mut state);
+        assert_eq!(state.network_cap, None);
+    }
+
+    #[test]
+    fn lane_budget_publish_goes_idle_only_after_quiet_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("lane/main.json");
+        let mut config = MonitorConfig::new(dir.path(), dir.path().join("m.json"), dir.path());
+        config.network_concurrency = Some(6);
+        config.lane_budget_publish_path = Some(status_path.clone());
+        let quiet = MonitorScanSummary::default();
+        let mut idle_scans = 0;
+        for _ in 0..crate::lane_budget::IDLE_SCANS_REQUIRED - 1 {
+            publish_lane_budget(&config, Some(&quiet), &mut idle_scans);
+            assert!(!crate::lane_budget::read_status(&status_path).unwrap().idle);
+        }
+        publish_lane_budget(&config, Some(&quiet), &mut idle_scans);
+        let status = crate::lane_budget::read_status(&status_path).unwrap();
+        assert!(status.idle);
+        assert_eq!(status.lendable_network_slots, 6);
+        let busy = MonitorScanSummary {
+            originals_deleted: 1,
+            ..MonitorScanSummary::default()
+        };
+        publish_lane_budget(&config, Some(&busy), &mut idle_scans);
+        assert!(!crate::lane_budget::read_status(&status_path).unwrap().idle);
+        publish_lane_budget(&config, None, &mut idle_scans);
+        assert_eq!(idle_scans, 0, "a failed scan never counts as done");
     }
 
     #[test]
@@ -30468,6 +30752,9 @@ printf '%s\n' "$workspace" >> '{}'
             network_throttles_seen: 0,
             network_clean_releases: 0,
             waiting_cpu_only_slots: 1,
+            network_cap: None,
+            borrowed_cache: None,
+            last_logged_budget: None,
         };
 
         assert!(

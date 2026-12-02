@@ -58,8 +58,9 @@ use crate::metrics::VerifiedMetrics;
 use crate::monitor::{
     LegacyEmbeddedPreviewMigrationClassification, MonitorConfig, MonitorError, MonitorScanSummary,
     MonitorStats, acquire_monitor_run_guard, classify_legacy_embedded_preview_migration,
-    launchd_plist, log_monitor_failure_event, render_tui, reverify_upload_verified_heic_staged,
-    run_monitor_once, run_scan_root_preflight_probe, write_launchd_plist,
+    launchd_plist, log_monitor_failure_event, publish_lane_budget, render_tui,
+    reverify_upload_verified_heic_staged, run_monitor_once, run_scan_root_preflight_probe,
+    write_launchd_plist,
 };
 use crate::proof::NasRawProof;
 use crate::reconciliation::{OriginalAssetResolutionBatch, OriginalAssetResolutionError};
@@ -8921,6 +8922,7 @@ fn monitor_run<W: Write>(args: MonitorRunArgs, writer: &mut W) -> Result<(), Cli
         thread::sleep(Duration::from_secs(config.scan_interval_seconds));
     }
     let mut guard = acquire_monitor_run_guard(&config)?;
+    let mut lane_idle_scans = 0_u32;
     loop {
         if args
             .service_hard_stop
@@ -8937,12 +8939,16 @@ fn monitor_run<W: Write>(args: MonitorRunArgs, writer: &mut W) -> Result<(), Cli
             continue;
         }
         match run_monitor_once(&config, &mut guard) {
-            Ok(summary) => write_scan_summary(writer, &summary)?,
+            Ok(summary) => {
+                publish_lane_budget(&config, Some(&summary), &mut lane_idle_scans);
+                write_scan_summary(writer, &summary)?
+            }
             Err(error) if args.once => {
                 log_monitor_failure_event(&error);
                 return Err(error.into());
             }
             Err(error) => {
+                publish_lane_budget(&config, None, &mut lane_idle_scans);
                 log_monitor_failure_event(&error);
                 eprintln!("monitor failed: {error}");
             }
