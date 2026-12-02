@@ -599,6 +599,35 @@ pub fn tracked_raw_paths(manifest: &Manifest) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Pick a NAS DNG to reuse for an untracked iCloud RAW of this size.
+/// Prefers a unique candidate; if several exist, the one under `download_root`.
+/// Skips same-stem suffix duplicates. Never deletes from the NAS.
+pub fn choose_nas_file_for_untracked_raw(
+    candidates: &[PathBuf],
+    download_root: &Path,
+    tracked_paths: &[PathBuf],
+) -> Option<PathBuf> {
+    let eligible: Vec<&PathBuf> = candidates
+        .iter()
+        .filter(|path| !is_same_stem_suffix_dupe(path, tracked_paths.iter().cloned()))
+        .collect();
+    match eligible.as_slice() {
+        [path] => Some((*path).clone()),
+        _ => {
+            let in_root: Vec<&PathBuf> = eligible
+                .iter()
+                .copied()
+                .filter(|path| path.starts_with(download_root))
+                .collect();
+            if let [path] = in_root.as_slice() {
+                Some((*path).clone())
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// SharedSync deletes may run only after this check passes. Never includes
 /// owner identifiers or session material in the reason string.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1484,5 +1513,29 @@ mod tests {
             select_readmit_batch(&manifest, 10, MIN_FREE_BYTES_FOR_READMIT).is_empty(),
             "admission requires a raw_present classification"
         );
+    }
+
+    #[test]
+    fn untracked_raw_prefers_unique_and_download_root_and_skips_suffix_dupes() {
+        let root = PathBuf::from("/nas/iCloud/SharedSync");
+        let unique = PathBuf::from("/nas/iCloud/SharedSync/IMG_0001.DNG");
+        assert_eq!(
+            choose_nas_file_for_untracked_raw(std::slice::from_ref(&unique), &root, &[]),
+            Some(unique.clone())
+        );
+        let other = PathBuf::from("/nas/Pictures/IMG_0001.DNG");
+        assert_eq!(
+            choose_nas_file_for_untracked_raw(&[other.clone(), unique.clone()], &root, &[]),
+            Some(unique.clone())
+        );
+        let dupe = PathBuf::from("/nas/iCloud/SharedSync/IMG_0001-18877997.DNG");
+        let tracked = vec![PathBuf::from("/already/IMG_0001.DNG")];
+        assert_eq!(
+            choose_nas_file_for_untracked_raw(&[dupe], &root, &tracked),
+            None
+        );
+        let a = PathBuf::from("/nas/iCloud/SharedSync/IMG_A.DNG");
+        let b = PathBuf::from("/nas/iCloud/SharedSync/IMG_B.DNG");
+        assert_eq!(choose_nas_file_for_untracked_raw(&[a, b], &root, &[]), None);
     }
 }

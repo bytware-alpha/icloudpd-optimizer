@@ -1601,6 +1601,18 @@ pub fn run_monitor_once(
                 "lifecycle_capacity": capacity,
             }),
         );
+        let remaining = config
+            .max_lifecycle_per_scan
+            .saturating_sub(pending_lifecycle_count_for_config(&manifest, config));
+        admit_untracked_zone_raws_from_nas(
+            config,
+            &state_store,
+            &mut manifest,
+            &mut summary,
+            started,
+            remaining,
+            free_bytes,
+        )?;
     }
     let mut active_lifecycle_ids = if config.full_lifecycle {
         active_lifecycle_asset_ids_for_config(config, &manifest)
@@ -6511,6 +6523,194 @@ fn resolve_original_assets(
         active_lifecycle_asset_ids,
         None,
     )
+}
+
+fn admit_untracked_zone_raws_from_nas(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    summary: &mut MonitorScanSummary,
+    started_unix_seconds: u64,
+    capacity: usize,
+    free_bytes: u64,
+) -> Result<(), MonitorError> {
+    let Some(index) = load_fresh_zone_fingerprint_index(config) else {
+        log_monitor_event(
+            "untracked_zone_raw_admission",
+            started_unix_seconds,
+            json!({
+                "admitted": 0,
+                "available": 0,
+                "reason": "no_fresh_index",
+            }),
+        );
+        return Ok(());
+    };
+    let paused = crate::reresolve::readmit_should_pause(free_bytes);
+    let limit = capacity.min(crate::reresolve::MAX_READMIT_PER_SCAN);
+    let Some(nas_index) = nas_index() else {
+        log_monitor_event(
+            "untracked_zone_raw_admission",
+            started_unix_seconds,
+            json!({
+                "admitted": 0,
+                "reason": "nas_index_unavailable",
+                "paused_for_disk": paused,
+                "lifecycle_capacity": capacity,
+            }),
+        );
+        return Ok(());
+    };
+
+    let mut tracked_sizes = std::collections::BTreeSet::new();
+    let mut tracked_record_names = std::collections::BTreeSet::new();
+    for record in manifest.records().values() {
+        if record.state != State::Deleted
+            && let Some((_, size)) = crate::reresolve::nas_sha_and_size(record)
+        {
+            tracked_sizes.insert(size);
+        }
+        for proof in record.proofs.values() {
+            collect_record_names(proof, &mut tracked_record_names);
+        }
+    }
+
+    let untracked: Vec<&crate::reresolve::IndexedResource> = index
+        .resources
+        .iter()
+        .filter(|resource| {
+            resource.kind == crate::reresolve::IndexedResourceKind::Raw
+                && !tracked_record_names.contains(&resource.record_name)
+                && !tracked_sizes.contains(&resource.size_bytes)
+        })
+        .collect();
+    let available = untracked.len() as u64;
+    if paused || limit == 0 {
+        log_monitor_event(
+            "untracked_zone_raw_admission",
+            started_unix_seconds,
+            json!({
+                "admitted": 0,
+                "available": available,
+                "paused_for_disk": paused,
+                "lifecycle_capacity": capacity,
+                "reason": if paused { "disk_low" } else { "lifecycle_full" },
+            }),
+        );
+        return Ok(());
+    }
+
+    let mut tracked_paths = crate::reresolve::tracked_raw_paths(manifest);
+    let now = std::time::SystemTime::now();
+    let mut admitted = 0_u64;
+    let mut skipped_suffix_or_ambiguous = 0_u64;
+    let mut skipped_not_ready = 0_u64;
+    let mut skipped_known = 0_u64;
+
+    for resource in untracked {
+        if admitted >= limit as u64 {
+            break;
+        }
+        let files = match nas_index.find_by_size(resource.size_bytes) {
+            Ok(files) => files,
+            Err(_) => continue,
+        };
+        let candidates: Vec<PathBuf> = files
+            .into_iter()
+            .map(|file| file.path)
+            .filter(|path| is_raw_path(path))
+            .collect();
+        let Some(path) = crate::reresolve::choose_nas_file_for_untracked_raw(
+            &candidates,
+            &config.download_root,
+            &tracked_paths,
+        ) else {
+            skipped_suffix_or_ambiguous = skipped_suffix_or_ambiguous.saturating_add(1);
+            continue;
+        };
+        let asset_id = match monitor_asset_id(&config.download_root, &path) {
+            Ok(asset_id) => asset_id,
+            Err(_) => {
+                skipped_suffix_or_ambiguous = skipped_suffix_or_ambiguous.saturating_add(1);
+                continue;
+            }
+        };
+        if manifest.records().contains_key(&asset_id) {
+            skipped_known = skipped_known.saturating_add(1);
+            continue;
+        }
+        match prove_and_record_nas(
+            manifest,
+            &asset_id,
+            &path,
+            &config.nas_root,
+            config.min_age_days,
+            now,
+        ) {
+            Ok(record) => {
+                if let Ok(nas) = decode_monitor_proof::<NasRawProof>(record, "nas") {
+                    let _ = record_source_age_proof(
+                        manifest,
+                        &asset_id,
+                        SourceAgeProof {
+                            source_captured_unix_seconds: nas.modified_unix_seconds,
+                            verified_at_unix_seconds: started_unix_seconds,
+                            min_age_seconds: config.min_age_days.saturating_mul(24 * 60 * 60),
+                        },
+                    );
+                }
+                tracked_paths.push(path);
+                admitted = admitted.saturating_add(1);
+            }
+            Err(error) if workflow_error_is_not_ready(&error) => {
+                skipped_not_ready = skipped_not_ready.saturating_add(1);
+            }
+            Err(error) => {
+                record_monitor_failure(summary, error);
+            }
+        }
+    }
+
+    if admitted > 0 {
+        checkpoint_manifest_state(state_store, manifest)?;
+    }
+    log_monitor_event(
+        "untracked_zone_raw_admission",
+        started_unix_seconds,
+        json!({
+            "admitted": admitted,
+            "available": available,
+            "skipped_suffix_or_ambiguous": skipped_suffix_or_ambiguous,
+            "skipped_not_ready": skipped_not_ready,
+            "skipped_known": skipped_known,
+            "paused_for_disk": paused,
+            "lifecycle_capacity": capacity,
+        }),
+    );
+    Ok(())
+}
+
+fn collect_record_names(value: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(name) = map
+                .get("record_name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                out.insert(name.to_string());
+            }
+            for child in map.values() {
+                collect_record_names(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                collect_record_names(child, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn leftover_fingerprint_index_path(config: &MonitorConfig) -> PathBuf {

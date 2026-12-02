@@ -506,6 +506,18 @@ impl NasIndex {
         Ok(files)
     }
 
+    /// Every indexed file with exactly this size, hashed or not.
+    pub fn find_by_size(&self, size_bytes: u64) -> Result<Vec<IndexedFile>, NasIndexError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT path,size_bytes,mtime_nanos,sha256 FROM files WHERE size_bytes=?1 ORDER BY path",
+        )?;
+        let files = stmt
+            .query_map(params![size_bytes as i64], row_to_file)?
+            .collect::<Result<_, _>>()?;
+        Ok(files)
+    }
+
     /// Verdict from the index alone, without touching the NAS. Used for
     /// per-cycle counts; the delete gate uses [`NasIndex::verdict`].
     pub fn indexed_verdict(
@@ -879,6 +891,7 @@ mod tests {
         index.hash_pending(&[], &BTreeSet::new(), u64::MAX).unwrap();
         let copies = index.find_by_content(10, &sha(b"same-bytes")).unwrap();
         assert_eq!(copies.len(), 2);
+        assert_eq!(index.find_by_size(10).unwrap().len(), 3);
         assert!(copies.iter().all(reverify_exact_copy));
         assert_eq!(
             index.verdict(&icloud, 10, &sha(b"same-bytes")).unwrap(),
