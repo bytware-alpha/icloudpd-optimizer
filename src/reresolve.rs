@@ -872,6 +872,153 @@ pub fn choose_nas_file_for_untracked_raw(
     }
 }
 
+/// File next to the zone index that remembers why an untracked iCloud RAW was
+/// not admitted. Each entry is an explicit, visible reason with an expiry, so
+/// no RAW sits in iCloud unexplained and nothing is re-hashed every scan.
+pub const ADMISSION_LEDGER_FILE: &str = "untracked-admission-ledger.json";
+/// Reasons that needed NAS hashing are kept this long before a fresh look.
+pub const LEDGER_HASHED_TTL_SECONDS: u64 = 72 * 60 * 60;
+/// "No NAS copy" is cheap to re-check and a copy may arrive, so look sooner.
+pub const LEDGER_NO_COPY_TTL_SECONDS: u64 = 6 * 60 * 60;
+
+pub const REASON_NO_NAS_COPY: &str = "no_nas_copy";
+pub const REASON_CONTENT_MATCHES_TRACKED: &str = "content_matches_tracked_photo";
+pub const REASON_AMBIGUOUS_CONTENT: &str = "ambiguous_nas_content";
+pub const REASON_NAS_COPY_TRACKED: &str = "nas_copy_already_tracked";
+pub const REASON_OUTSIDE_LANE_ROOT: &str = "nas_copy_outside_lane_root";
+pub const REASON_IDENTICAL_IN_ICLOUD: &str = "identical_content_in_icloud_twice";
+
+pub fn admission_ledger_path(manifest_path: &Path) -> PathBuf {
+    fingerprint_index_path(manifest_path).with_file_name(ADMISSION_LEDGER_FILE)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdmissionLedgerEntry {
+    pub reason: String,
+    pub size_bytes: u64,
+    pub decided_at_unix_seconds: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdmissionLedger {
+    #[serde(default)]
+    pub schema_version: u64,
+    #[serde(default)]
+    pub entries: BTreeMap<String, AdmissionLedgerEntry>,
+}
+
+impl AdmissionLedger {
+    /// A missing or unreadable ledger is simply empty: every RAW is looked at
+    /// again, which is slower but never unsafe.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec(self).map_err(std::io::Error::other)?,
+        )?;
+        std::fs::rename(&tmp, path)
+    }
+
+    fn ttl(reason: &str) -> u64 {
+        if reason == REASON_NO_NAS_COPY {
+            LEDGER_NO_COPY_TTL_SECONDS
+        } else {
+            LEDGER_HASHED_TTL_SECONDS
+        }
+    }
+
+    /// The reason a RAW was set aside, while that decision is still current
+    /// for the same size.
+    pub fn fresh_reason(&self, record_name: &str, size_bytes: u64, now: u64) -> Option<&str> {
+        let entry = self.entries.get(record_name)?;
+        (entry.size_bytes == size_bytes
+            && now.saturating_sub(entry.decided_at_unix_seconds) < Self::ttl(&entry.reason))
+        .then_some(entry.reason.as_str())
+    }
+
+    pub fn record(&mut self, record_name: &str, size_bytes: u64, reason: &str, now: u64) {
+        self.schema_version = 1;
+        self.entries.insert(
+            record_name.to_string(),
+            AdmissionLedgerEntry {
+                reason: reason.to_string(),
+                size_bytes,
+                decided_at_unix_seconds: now,
+            },
+        );
+    }
+
+    /// Forget RAWs that left iCloud or were admitted since.
+    pub fn retain_only(&mut self, still_untracked: &BTreeSet<&str>) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|name, _| still_untracked.contains(name.as_str()));
+        self.entries.len() != before
+    }
+
+    pub fn reason_counts(&self, now: u64) -> BTreeMap<String, u64> {
+        let mut counts = BTreeMap::new();
+        for (name, entry) in &self.entries {
+            if self.fresh_reason(name, entry.size_bytes, now).is_some() {
+                *counts.entry(entry.reason.clone()).or_default() += 1;
+            }
+        }
+        counts
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UntrackedNasVerdict {
+    /// Exactly one distinct NAS content, not already a tracked photo.
+    Admit(PathBuf),
+    NoNasCopy,
+    /// Every NAS candidate is byte-identical to a photo already tracked.
+    ContentMatchesTracked,
+    /// More than one distinct NAS content has this size, so the NAS side
+    /// cannot say which one is the iCloud RAW. Never guessed.
+    AmbiguousContent,
+}
+
+/// Decide from the SHA-256 of every NAS file of the iCloud RAW's size. NAS
+/// copies with identical bytes count once; the copy under the lane's download
+/// root is preferred. The exact iCloud-side byte match still happens later in
+/// the resolver, which hashes the downloaded RAW and needs a unique hit.
+pub fn decide_untracked_nas_content(
+    hashed: &[(PathBuf, String)],
+    download_root: &Path,
+    tracked_shas: &BTreeSet<String>,
+) -> UntrackedNasVerdict {
+    if hashed.is_empty() {
+        return UntrackedNasVerdict::NoNasCopy;
+    }
+    let fresh: Vec<&(PathBuf, String)> = hashed
+        .iter()
+        .filter(|(_, sha)| !tracked_shas.contains(sha))
+        .collect();
+    if fresh.is_empty() {
+        return UntrackedNasVerdict::ContentMatchesTracked;
+    }
+    let distinct: BTreeSet<&str> = fresh.iter().map(|(_, sha)| sha.as_str()).collect();
+    if distinct.len() > 1 {
+        return UntrackedNasVerdict::AmbiguousContent;
+    }
+    let mut paths: Vec<&PathBuf> = fresh.iter().map(|(path, _)| path).collect();
+    paths.sort();
+    let chosen = paths
+        .iter()
+        .find(|path| path.starts_with(download_root))
+        .or_else(|| paths.first())
+        .expect("fresh is non-empty");
+    UntrackedNasVerdict::Admit((**chosen).clone())
+}
+
 /// SharedSync deletes may run only after this check passes. Never includes
 /// owner identifiers or session material in the reason string.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1592,6 +1739,88 @@ mod tests {
             Err(ReresolveError::NotEligible)
         ));
         assert!(stale_source_age_candidates(&manifest, floor).is_empty());
+    }
+
+    #[test]
+    fn untracked_nas_content_decision_never_guesses() {
+        let root = Path::new("/n/lane");
+        let h = |p: &str, sha: &str| (PathBuf::from(p), sha.to_string());
+        let none = BTreeSet::new();
+        assert_eq!(
+            decide_untracked_nas_content(&[], root, &none),
+            UntrackedNasVerdict::NoNasCopy
+        );
+        // One content: admitted.
+        assert_eq!(
+            decide_untracked_nas_content(&[h("/n/lane/a.DNG", "aa")], root, &none),
+            UntrackedNasVerdict::Admit(PathBuf::from("/n/lane/a.DNG"))
+        );
+        // Byte-identical NAS copies count once; the lane copy wins.
+        assert_eq!(
+            decide_untracked_nas_content(
+                &[h("/n/other/a.DNG", "aa"), h("/n/lane/a-9.DNG", "aa")],
+                root,
+                &none
+            ),
+            UntrackedNasVerdict::Admit(PathBuf::from("/n/lane/a-9.DNG"))
+        );
+        // Two different contents of the same size: ambiguous, not guessed.
+        assert_eq!(
+            decide_untracked_nas_content(
+                &[h("/n/lane/a.DNG", "aa"), h("/n/lane/b.DNG", "bb")],
+                root,
+                &none
+            ),
+            UntrackedNasVerdict::AmbiguousContent
+        );
+        // Bytes already tracked: not admitted again; a different one still is.
+        let tracked: BTreeSet<String> = ["aa".to_string()].into();
+        assert_eq!(
+            decide_untracked_nas_content(&[h("/n/lane/a.DNG", "aa")], root, &tracked),
+            UntrackedNasVerdict::ContentMatchesTracked
+        );
+        assert_eq!(
+            decide_untracked_nas_content(
+                &[h("/n/lane/a.DNG", "aa"), h("/n/lane/b.DNG", "bb")],
+                root,
+                &tracked
+            ),
+            UntrackedNasVerdict::Admit(PathBuf::from("/n/lane/b.DNG"))
+        );
+    }
+
+    #[test]
+    fn admission_ledger_expires_and_forgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ADMISSION_LEDGER_FILE);
+        let mut ledger = AdmissionLedger::load(&path);
+        assert!(ledger.entries.is_empty());
+        ledger.record("rec-a", 10, REASON_AMBIGUOUS_CONTENT, 1_000);
+        ledger.record("rec-b", 20, REASON_NO_NAS_COPY, 1_000);
+        ledger.save(&path).unwrap();
+        let ledger = AdmissionLedger::load(&path);
+        assert_eq!(
+            ledger.fresh_reason("rec-a", 10, 2_000),
+            Some(REASON_AMBIGUOUS_CONTENT)
+        );
+        // A different size is a different photo.
+        assert_eq!(ledger.fresh_reason("rec-a", 11, 2_000), None);
+        // "no copy" is looked at again sooner than hashed reasons.
+        let later = 1_000 + LEDGER_NO_COPY_TTL_SECONDS + 1;
+        assert_eq!(ledger.fresh_reason("rec-b", 20, later), None);
+        assert_eq!(
+            ledger.fresh_reason("rec-a", 10, later),
+            Some(REASON_AMBIGUOUS_CONTENT)
+        );
+        assert_eq!(
+            ledger.fresh_reason("rec-a", 10, 1_000 + LEDGER_HASHED_TTL_SECONDS + 1),
+            None
+        );
+        assert_eq!(ledger.reason_counts(2_000).len(), 2);
+        let mut ledger = ledger;
+        let keep: BTreeSet<&str> = ["rec-a"].into();
+        assert!(ledger.retain_only(&keep));
+        assert!(ledger.entries.contains_key("rec-a") && !ledger.entries.contains_key("rec-b"));
     }
 
     #[test]

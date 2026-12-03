@@ -69,11 +69,11 @@ use crate::workflow::{
     ConversionResultProof, DeleteReconciliation, HeicVerificationInput, HeicVerificationProof,
     IcloudpdLocalMirrorProof, IcloudpdLocalMirrorProofDisposition, OriginalAssetProof,
     PrevalidatedDelete, SourceAgeProof, UploadProof, VerifiedHeic as UploadVerifiedHeic,
-    WorkflowError, approve_delete, hold_delete_for_review, icloudpd_local_mirror_proof_disposition,
-    icloudpd_local_mirror_ready_proofs, mark_delete_eligible, prepare_delete_reconciliation,
-    prevalidate_approved_original_delete, prove_and_record_nas,
-    reconciliation_exact_state_is_consistent, record_adjusted_source_proof,
-    record_current_heic_verification, record_icloudpd_local_mirror_proof,
+    WorkflowError, approve_delete, discover_raw_asset, hold_delete_for_review,
+    icloudpd_local_mirror_proof_disposition, icloudpd_local_mirror_ready_proofs,
+    mark_delete_eligible, prepare_delete_reconciliation, prevalidate_approved_original_delete,
+    prove_and_record_nas, reconciliation_exact_state_is_consistent, record_adjusted_source_proof,
+    record_current_heic_verification, record_icloudpd_local_mirror_proof, record_nas_proof,
     record_prevalidated_delete_execution_with_recently_deleted_proof,
     record_reconciled_delete_execution_with_recently_deleted_proof, record_source_age_proof,
     record_stage_failure, record_stage_failure_with_kind, record_upload_proof,
@@ -1584,7 +1584,6 @@ pub fn run_monitor_once(
             );
         }
         run_stuck_sweep(config, &state_store, &mut manifest, started)?;
-        refresh_stale_source_proofs(config, &state_store, &mut manifest, started)?;
         // The zone index is only reusable for six hours. If it lapses while
         // the lifecycle has room, rescan it: without a fresh index no
         // untracked RAW is admitted and the lane runs dry.
@@ -1655,6 +1654,9 @@ pub fn run_monitor_once(
             remaining,
             free_bytes,
         )?;
+        // After readmit and admission, before anything resolves: a photo
+        // readmitted this scan must not be held once for a stale proof.
+        refresh_stale_source_proofs(config, &state_store, &mut manifest, started)?;
     }
     let mut active_lifecycle_ids = if config.full_lifecycle {
         active_lifecycle_asset_ids_for_config(config, &manifest)
@@ -6684,6 +6686,12 @@ fn resolve_original_assets(
     )
 }
 
+/// NAS files hashed per scan while deciding untracked RAWs. Bounds NAS reads
+/// (streamed, tiny memory) so the lane's other work is not starved.
+const UNTRACKED_ADMISSION_HASH_BUDGET: usize = 96;
+/// More same-size NAS files than this is ambiguous without hashing them all.
+const UNTRACKED_ADMISSION_MAX_CANDIDATES: usize = 6;
+
 fn admit_untracked_zone_raws_from_nas(
     config: &MonitorConfig,
     state_store: &AssetStateStore,
@@ -6759,77 +6767,210 @@ fn admit_untracked_zone_raws_from_nas(
         return Ok(());
     }
 
-    let mut tracked_paths = crate::reresolve::tracked_raw_paths(manifest);
+    // Content, not size, decides. A same-size NAS file is only a candidate:
+    // every candidate is hashed (read-only) and admission needs exactly one
+    // distinct content that is not already a tracked photo. The resolver
+    // later hashes the iCloud download and needs a unique exact hit too.
+    let tracked_paths: std::collections::BTreeSet<PathBuf> =
+        crate::reresolve::tracked_raw_paths(manifest)
+            .into_iter()
+            .collect();
+    let mut tracked_shas: std::collections::BTreeSet<String> = manifest
+        .records()
+        .values()
+        .filter_map(|record| crate::reresolve::nas_sha_and_size(record).map(|(sha, _)| sha))
+        .collect();
+    let mut tracked_paths = tracked_paths;
+    let mut twin_checksums: BTreeMap<(u64, &str), u32> = BTreeMap::new();
+    for resource in &index.resources {
+        if resource.kind == crate::reresolve::IndexedResourceKind::Raw
+            && let Some(checksum) = resource.file_checksum.as_deref()
+        {
+            *twin_checksums
+                .entry((resource.size_bytes, checksum))
+                .or_default() += 1;
+        }
+    }
+    let ledger_path = crate::reresolve::admission_ledger_path(&config.manifest_path);
+    let mut ledger = crate::reresolve::AdmissionLedger::load(&ledger_path);
+    let mut ledger_dirty = false;
+    let now_secs = current_unix_seconds();
     let now = std::time::SystemTime::now();
     let mut admitted = 0_u64;
-    let mut skipped_suffix_or_ambiguous = 0_u64;
     let mut skipped_not_ready = 0_u64;
     let mut skipped_known = 0_u64;
+    let mut skipped_by_ledger = 0_u64;
+    let mut set_aside: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut hashed_files = 0_usize;
+    let mut admitted_ids: Vec<String> = Vec::new();
+    let untracked_names: std::collections::BTreeSet<&str> = untracked
+        .iter()
+        .map(|resource| resource.record_name.as_str())
+        .collect();
 
     for resource in untracked {
-        if admitted >= limit as u64 {
+        if admitted >= limit as u64 || hashed_files >= UNTRACKED_ADMISSION_HASH_BUDGET {
             break;
+        }
+        if ledger
+            .fresh_reason(&resource.record_name, resource.size_bytes, now_secs)
+            .is_some()
+        {
+            skipped_by_ledger = skipped_by_ledger.saturating_add(1);
+            continue;
+        }
+        let mut set_aside_with =
+            |reason: &'static str, ledger: &mut crate::reresolve::AdmissionLedger| {
+                ledger.record(&resource.record_name, resource.size_bytes, reason, now_secs);
+                *set_aside.entry(reason).or_default() += 1;
+            };
+        if let Some(checksum) = resource.file_checksum.as_deref()
+            && twin_checksums
+                .get(&(resource.size_bytes, checksum))
+                .copied()
+                .unwrap_or(0)
+                > 1
+        {
+            set_aside_with(crate::reresolve::REASON_IDENTICAL_IN_ICLOUD, &mut ledger);
+            ledger_dirty = true;
+            continue;
         }
         let files = match nas_index.find_by_size(resource.size_bytes) {
             Ok(files) => files,
             Err(_) => continue,
         };
-        let candidates: Vec<PathBuf> = files
+        let raw_paths: Vec<PathBuf> = files
             .into_iter()
             .map(|file| file.path)
             .filter(|path| is_raw_path(path))
             .collect();
-        let Some(path) = crate::reresolve::choose_nas_file_for_untracked_raw(
-            &candidates,
-            &config.download_root,
-            &tracked_paths,
-        ) else {
-            skipped_suffix_or_ambiguous = skipped_suffix_or_ambiguous.saturating_add(1);
-            continue;
-        };
-        let asset_id = match monitor_asset_id(&config.download_root, &path) {
-            Ok(asset_id) => asset_id,
-            Err(_) => {
-                skipped_suffix_or_ambiguous = skipped_suffix_or_ambiguous.saturating_add(1);
-                continue;
-            }
-        };
-        if manifest.records().contains_key(&asset_id) {
-            skipped_known = skipped_known.saturating_add(1);
+        let candidates: Vec<PathBuf> = raw_paths
+            .iter()
+            .filter(|path| !tracked_paths.contains(*path))
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            let reason = if raw_paths.is_empty() {
+                crate::reresolve::REASON_NO_NAS_COPY
+            } else {
+                crate::reresolve::REASON_NAS_COPY_TRACKED
+            };
+            set_aside_with(reason, &mut ledger);
+            ledger_dirty = true;
             continue;
         }
-        match prove_and_record_nas(
-            manifest,
-            &asset_id,
-            &path,
-            &config.nas_root,
-            config.min_age_days,
-            now,
+        if candidates.len() > UNTRACKED_ADMISSION_MAX_CANDIDATES {
+            set_aside_with(crate::reresolve::REASON_AMBIGUOUS_CONTENT, &mut ledger);
+            ledger_dirty = true;
+            continue;
+        }
+        let mut proofs: Vec<(PathBuf, NasRawProof)> = Vec::new();
+        let mut unreadable = false;
+        for path in &candidates {
+            hashed_files += 1;
+            match crate::proof::prove_nas_raw(
+                &config.nas_root,
+                path,
+                config.min_age_days.max(MIN_RAW_AGE_DAYS),
+                now,
+            ) {
+                Ok(proof) => proofs.push((path.clone(), proof)),
+                Err(_) => unreadable = true,
+            }
+        }
+        if unreadable {
+            // Too young or briefly unreadable: no verdict, look again later.
+            skipped_not_ready = skipped_not_ready.saturating_add(1);
+            continue;
+        }
+        let hashed: Vec<(PathBuf, String)> = proofs
+            .iter()
+            .map(|(path, proof)| (path.clone(), proof.sha256.clone()))
+            .collect();
+        match crate::reresolve::decide_untracked_nas_content(
+            &hashed,
+            &config.download_root,
+            &tracked_shas,
         ) {
-            Ok(record) => {
-                if let Ok(nas) = decode_monitor_proof::<NasRawProof>(record, "nas") {
-                    let _ = record_source_age_proof(
-                        manifest,
-                        &asset_id,
-                        SourceAgeProof {
-                            source_captured_unix_seconds: nas.modified_unix_seconds,
-                            verified_at_unix_seconds: started_unix_seconds,
-                            min_age_seconds: config.min_age_days.saturating_mul(24 * 60 * 60),
-                        },
-                    );
+            crate::reresolve::UntrackedNasVerdict::NoNasCopy => {
+                set_aside_with(crate::reresolve::REASON_NO_NAS_COPY, &mut ledger);
+                ledger_dirty = true;
+            }
+            crate::reresolve::UntrackedNasVerdict::ContentMatchesTracked => {
+                set_aside_with(
+                    crate::reresolve::REASON_CONTENT_MATCHES_TRACKED,
+                    &mut ledger,
+                );
+                ledger_dirty = true;
+            }
+            crate::reresolve::UntrackedNasVerdict::AmbiguousContent => {
+                set_aside_with(crate::reresolve::REASON_AMBIGUOUS_CONTENT, &mut ledger);
+                ledger_dirty = true;
+            }
+            crate::reresolve::UntrackedNasVerdict::Admit(path) => {
+                let Ok(asset_id) = monitor_asset_id(&config.download_root, &path) else {
+                    set_aside_with(crate::reresolve::REASON_OUTSIDE_LANE_ROOT, &mut ledger);
+                    ledger_dirty = true;
+                    continue;
+                };
+                if manifest.records().contains_key(&asset_id) {
+                    skipped_known = skipped_known.saturating_add(1);
+                    continue;
                 }
-                tracked_paths.push(path);
-                admitted = admitted.saturating_add(1);
-            }
-            Err(error) if workflow_error_is_not_ready(&error) => {
-                skipped_not_ready = skipped_not_ready.saturating_add(1);
-            }
-            Err(error) => {
-                record_monitor_failure(summary, error);
+                let Some((_, nas)) = proofs.into_iter().find(|(candidate, _)| *candidate == path)
+                else {
+                    continue;
+                };
+                let sha = nas.sha256.clone();
+                let modified = nas.modified_unix_seconds;
+                let canonical = nas.canonical_path.clone();
+                let recorded = match discover_raw_asset(manifest, &asset_id, canonical) {
+                    Ok(_) => record_nas_proof(manifest, &asset_id, nas).map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                match recorded {
+                    Ok(_) => {
+                        let _ = record_source_age_proof(
+                            manifest,
+                            &asset_id,
+                            SourceAgeProof {
+                                source_captured_unix_seconds: modified,
+                                verified_at_unix_seconds: started_unix_seconds,
+                                min_age_seconds: config.min_age_days.saturating_mul(24 * 60 * 60),
+                            },
+                        );
+                        tracked_paths.insert(path);
+                        tracked_shas.insert(sha);
+                        admitted_ids.push(resource.record_name.clone());
+                        admitted = admitted.saturating_add(1);
+                    }
+                    Err(error) if workflow_error_is_not_ready(&error) => {
+                        skipped_not_ready = skipped_not_ready.saturating_add(1);
+                    }
+                    Err(error) => {
+                        record_monitor_failure(summary, error);
+                    }
+                }
             }
         }
     }
 
+    // Forget RAWs that left iCloud or were admitted; keep the rest visible.
+    let still_untracked: std::collections::BTreeSet<&str> = untracked_names
+        .iter()
+        .copied()
+        .filter(|name| !admitted_ids.iter().any(|id| id == name))
+        .collect();
+    if ledger.retain_only(&still_untracked) {
+        ledger_dirty = true;
+    }
+    if ledger_dirty && let Err(error) = ledger.save(&ledger_path) {
+        log_monitor_event(
+            "untracked_admission_ledger_save_failed",
+            started_unix_seconds,
+            json!({ "error": error.to_string() }),
+        );
+    }
     if admitted > 0 {
         checkpoint_manifest_state(state_store, manifest)?;
     }
@@ -6839,9 +6980,12 @@ fn admit_untracked_zone_raws_from_nas(
         json!({
             "admitted": admitted,
             "available": available,
-            "skipped_suffix_or_ambiguous": skipped_suffix_or_ambiguous,
+            "set_aside_this_scan": set_aside,
+            "kept_in_icloud_with_reason": ledger.reason_counts(now_secs),
+            "skipped_by_ledger": skipped_by_ledger,
             "skipped_not_ready": skipped_not_ready,
             "skipped_known": skipped_known,
+            "nas_files_hashed": hashed_files,
             "paused_for_disk": paused,
             "lifecycle_capacity": capacity,
         }),
@@ -6886,7 +7030,8 @@ fn refresh_stale_source_proofs(
     manifest: &mut Manifest,
     started_unix_seconds: u64,
 ) -> Result<(), MonitorError> {
-    const MAX_REFRESH_PER_SCAN: usize = 16;
+    // Sized to the readmit batch (32 per scan): each is one streamed NAS hash.
+    const MAX_REFRESH_PER_SCAN: usize = 32;
     let mut candidates =
         crate::reresolve::stale_source_age_candidates(manifest, MIN_RAW_AGE_SECONDS);
     if candidates.is_empty() {
