@@ -2647,6 +2647,9 @@ fn discover_monitor_candidates(
     Ok(usize::try_from(summary.candidates_verified.saturating_sub(before)).unwrap_or(usize::MAX))
 }
 
+/// How long an empty discovery walk suppresses further walks in one run.
+const CONTINUOUS_DISCOVERY_EMPTY_COOLDOWN_SECONDS: u64 = 600;
+
 fn run_rolling_lifecycle_passes(
     config: &MonitorConfig,
     state_store: &Arc<AssetStateStore>,
@@ -2674,6 +2677,10 @@ fn run_rolling_lifecycle_passes(
     let mut active_ids = initial_active_lifecycle_asset_ids.to_vec();
     let mut deferred_worker_asset_ids = BTreeSet::new();
     let mut admitted_delete_asset_ids = BTreeSet::new();
+    // A discovery walk that verified nothing is not repeated at every pass
+    // boundary: walking the whole NAS tree took one to ten minutes per pass
+    // while the workers sat idle.
+    let mut discovery_retry_after_unix_seconds = 0_u64;
     for pass_index in 0..max_passes {
         if active_ids.is_empty() {
             break;
@@ -2751,14 +2758,21 @@ fn run_rolling_lifecycle_passes(
                     refreshed_active_ids = active_lifecycle_asset_ids_for_config(config, manifest);
                     refilled = refilled.saturating_add(manifest.records().len() - records_before);
                 }
-                refilled = refilled.saturating_add(discover_monitor_candidates(
-                    config,
-                    discovery,
-                    manifest,
-                    summary,
-                    summary.started_unix_seconds,
-                    free_slots.saturating_sub(refilled),
-                )?);
+                if current_unix_seconds() >= discovery_retry_after_unix_seconds {
+                    let discovered = discover_monitor_candidates(
+                        config,
+                        discovery,
+                        manifest,
+                        summary,
+                        summary.started_unix_seconds,
+                        free_slots.saturating_sub(refilled),
+                    )?;
+                    if discovered == 0 {
+                        discovery_retry_after_unix_seconds = current_unix_seconds()
+                            .saturating_add(CONTINUOUS_DISCOVERY_EMPTY_COOLDOWN_SECONDS);
+                    }
+                    refilled = refilled.saturating_add(discovered);
+                }
                 if refilled > 0 {
                     checkpoint_manifest_state(state_store, manifest)?;
                     refreshed_active_ids = active_lifecycle_asset_ids_for_config(config, manifest);
