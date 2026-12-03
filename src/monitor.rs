@@ -2573,6 +2573,7 @@ fn discover_monitor_candidates(
 ) -> Result<usize, MonitorError> {
     let now = SystemTime::now();
     let before = summary.candidates_verified;
+    let mut tracked_stems = crate::reresolve::TrackedStemIndex::from_manifest(manifest);
     visit_raw_paths(
         context.download_root,
         config.scan_recursive,
@@ -2587,10 +2588,7 @@ fn discover_monitor_candidates(
                 return Ok(VisitDecision::Continue);
             }
             if manifest.records().get(&asset_id).is_none()
-                && crate::reresolve::is_same_stem_suffix_dupe(
-                    &raw_path,
-                    crate::reresolve::tracked_raw_paths(manifest),
-                )
+                && tracked_stems.is_same_stem_suffix_dupe(&raw_path)
             {
                 summary.skipped_known = summary.skipped_known.saturating_add(1);
                 return Ok(VisitDecision::Continue);
@@ -2632,6 +2630,7 @@ fn discover_monitor_candidates(
                         },
                     )?;
                     summary.candidates_verified = summary.candidates_verified.saturating_add(1);
+                    tracked_stems.insert(&raw_path);
                     pending_capacity = pending_capacity.saturating_sub(1);
                 }
                 Err(error) if workflow_error_is_not_ready(&error) => {
@@ -2725,14 +2724,41 @@ fn run_rolling_lifecycle_passes(
             let free_slots =
                 continuous_queue_free_slots(config, manifest, refreshed_active_ids.len());
             if free_slots > 0 {
-                refilled = discover_monitor_candidates(
+                // Admit untracked iCloud RAWs at every pass boundary, not
+                // only at scan start: a scan can run for an hour, and the
+                // prelude's single batch left the workers starved.
+                let records_before = manifest.records().len();
+                let capacity = config
+                    .max_lifecycle_per_scan
+                    .saturating_sub(pending_lifecycle_count_for_config(manifest, config));
+                let free_bytes = available_bytes_at(Path::new("/")).unwrap_or(0);
+                if let Err(error) = admit_untracked_zone_raws_from_nas(
+                    config,
+                    state_store,
+                    manifest,
+                    summary,
+                    summary.started_unix_seconds,
+                    capacity,
+                    free_bytes,
+                ) {
+                    log_monitor_event(
+                        "untracked_zone_raw_admission_failed",
+                        summary.started_unix_seconds,
+                        json!({ "error": error.to_string() }),
+                    );
+                }
+                if manifest.records().len() > records_before {
+                    refreshed_active_ids = active_lifecycle_asset_ids_for_config(config, manifest);
+                    refilled = refilled.saturating_add(manifest.records().len() - records_before);
+                }
+                refilled = refilled.saturating_add(discover_monitor_candidates(
                     config,
                     discovery,
                     manifest,
                     summary,
                     summary.started_unix_seconds,
-                    free_slots,
-                )?;
+                    free_slots.saturating_sub(refilled),
+                )?);
                 if refilled > 0 {
                     checkpoint_manifest_state(state_store, manifest)?;
                     refreshed_active_ids = active_lifecycle_asset_ids_for_config(config, manifest);
@@ -7775,6 +7801,37 @@ fn resolve_original_asset_batches_parallel(
         })
         .collect::<Vec<_>>();
 
+    let mut remaining = jobs;
+    while !remaining.is_empty() {
+        let rest = remaining.split_off(remaining.len().min(ORIGINAL_ASSET_RESOLVE_PARALLELISM));
+        let chunk = std::mem::replace(&mut remaining, rest);
+        resolve_original_asset_job_chunk(
+            config,
+            state_store,
+            manifest,
+            summary,
+            &session,
+            chunk,
+            max_batches,
+        )?;
+    }
+    Ok(())
+}
+
+/// At most this many resolver batches talk to CloudKit and hash downloads at
+/// once. Each batch holds one downloaded RAW in memory, so this also bounds
+/// resolver memory on the 8 GB home Mac.
+const ORIGINAL_ASSET_RESOLVE_PARALLELISM: usize = 6;
+
+fn resolve_original_asset_job_chunk(
+    config: &MonitorConfig,
+    state_store: &AssetStateStore,
+    manifest: &mut Manifest,
+    summary: &mut MonitorScanSummary,
+    session: &CloudKitDeleteSession,
+    jobs: Vec<OriginalAssetResolveBatchJob>,
+    max_batches: Option<usize>,
+) -> Result<(), MonitorError> {
     for job in &jobs {
         log_monitor_event(
             "original_asset_resolve_batch_started",
@@ -7819,31 +7876,49 @@ fn resolve_original_asset_batches_parallel(
         })
         .collect::<Vec<_>>();
 
+    // Record every result in memory, then write one durable checkpoint for the
+    // whole chunk. A checkpoint rewrites the full manifest, so one per batch
+    // made a 16-batch scan spend most of its time checkpointing.
+    let mut needs_checkpoint = false;
+    let mut first_error = None;
     for handle in handles {
         let job_result = handle.join().map_err(|_| MonitorError::CommandFailed {
             program: "icloudpd-optimizer",
             message: "parallel original asset resolver panicked".to_string(),
         })?;
-        record_original_asset_batch_job_result(
-            state_store,
+        match record_original_asset_batch_job_result(
             manifest,
             summary,
             &session.zone,
             job_result,
             max_batches,
-        )?;
+        ) {
+            Ok(changed) => needs_checkpoint |= changed,
+            Err(error) => {
+                needs_checkpoint = true;
+                first_error.get_or_insert(error);
+            }
+        }
     }
-    Ok(())
+    if needs_checkpoint {
+        checkpoint_manifest_state(state_store, manifest)?;
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
+/// Records one batch result in memory. Returns true when the manifest changed
+/// and the caller must checkpoint it.
 fn record_original_asset_batch_job_result(
-    state_store: &AssetStateStore,
     manifest: &mut Manifest,
     summary: &mut MonitorScanSummary,
     destination: &CloudKitLibraryDestination,
     job_result: OriginalAssetResolveBatchJobResult,
     max_batches: Option<usize>,
-) -> Result<(), MonitorError> {
+) -> Result<bool, MonitorError> {
+    let mut manifest_changed = false;
     let OriginalAssetResolveBatchJobResult { job, result } = job_result;
     match result {
         Ok(outcome) => {
@@ -7855,9 +7930,7 @@ fn record_original_asset_batch_job_result(
                 current_unix_seconds(),
                 summary,
             )?;
-            if resolution.manifest_changed() {
-                checkpoint_manifest_state(state_store, manifest)?;
-            }
+            manifest_changed |= resolution.manifest_changed();
             let mut fields = original_asset_resolve_batch_finished_fields(
                 job.asset_ids.len(),
                 &resolution,
@@ -7891,7 +7964,7 @@ fn record_original_asset_batch_job_result(
                     "original_asset_resolve",
                     &message,
                 )?;
-                checkpoint_manifest_state(state_store, manifest)?;
+                manifest_changed = true;
             }
             let mut fields = original_asset_resolve_batch_finished_fields(
                 job.asset_ids.len(),
@@ -7911,7 +7984,7 @@ fn record_original_asset_batch_job_result(
             );
         }
     }
-    Ok(())
+    Ok(manifest_changed)
 }
 
 fn original_asset_resolution_target_batches_to_run(

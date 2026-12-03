@@ -801,8 +801,14 @@ impl Manifest {
         };
 
         let write_result = (|| -> Result<(), ManifestError> {
-            serde_json::to_writer_pretty(&mut temp_file, &payload)?;
-            writeln!(temp_file)?;
+            // Buffer the pretty-printed payload: serde_json issues many tiny
+            // writes, and an unbuffered File turned a 60 MB export into
+            // ~20 s of syscalls on the production Mac.
+            let mut writer = std::io::BufWriter::with_capacity(1 << 20, &mut temp_file);
+            serde_json::to_writer_pretty(&mut writer, &payload)?;
+            writeln!(writer)?;
+            writer.flush()?;
+            drop(writer);
             temp_file.sync_all()?;
             Ok(())
         })();

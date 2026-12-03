@@ -835,6 +835,61 @@ pub fn is_same_stem_suffix_dupe(
     })
 }
 
+/// Index of tracked RAW names by collision stem. `is_same_stem_suffix_dupe`
+/// rebuilt and scanned every tracked path for each untracked file (thousands
+/// of untracked files times ~12k records, minutes per discovery walk). This
+/// answers the same question with one hash lookup.
+#[derive(Debug, Default, Clone)]
+pub struct TrackedStemIndex {
+    names_by_stem: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl TrackedStemIndex {
+    pub fn from_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut index = Self::default();
+        for path in paths {
+            index.insert(path);
+        }
+        index
+    }
+
+    pub fn from_manifest(manifest: &Manifest) -> Self {
+        Self::from_paths(
+            manifest
+                .records()
+                .values()
+                .map(|record| record.raw_path.as_path()),
+        )
+    }
+
+    pub fn insert(&mut self, path: &Path) {
+        let Some(stem) = dng_collision_stem(path) else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        self.names_by_stem.entry(stem).or_default().insert(name);
+    }
+
+    /// Same answer as `is_same_stem_suffix_dupe` over the indexed paths.
+    pub fn is_same_stem_suffix_dupe(&self, candidate: &Path) -> bool {
+        let Some(stem) = dng_collision_stem(candidate) else {
+            return false;
+        };
+        let candidate_name = candidate
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        self.names_by_stem
+            .get(&stem)
+            .is_some_and(|names| names.iter().any(|name| *name != candidate_name))
+    }
+}
+
 pub fn tracked_raw_paths(manifest: &Manifest) -> Vec<PathBuf> {
     manifest
         .records()
@@ -2022,6 +2077,39 @@ mod tests {
             true,
             None
         ));
+    }
+
+    #[test]
+    fn stem_index_matches_the_linear_suffix_dupe_check() {
+        let tracked = vec![
+            PathBuf::from("/library/IMG_1234.DNG"),
+            PathBuf::from("/library/IMG_9999-111.DNG"),
+            PathBuf::from("/library/._IMG_7777.DNG"),
+            PathBuf::from("/library/shot.CR2"),
+        ];
+        let index = TrackedStemIndex::from_paths(tracked.iter().map(PathBuf::as_path));
+        for candidate in [
+            "/library/IMG_1234-18877997.DNG",
+            "/library/IMG_1234.DNG",
+            "/library/IMG_5555.DNG",
+            "/library/IMG_9999.DNG",
+            "/library/IMG_9999-111.DNG",
+            "/library/IMG_9999-222.DNG",
+            "/library/._IMG_7777-5.DNG",
+            "/library/shot-9.CR2",
+            "/library/SHOT.cr2",
+        ] {
+            assert_eq!(
+                index.is_same_stem_suffix_dupe(Path::new(candidate)),
+                is_same_stem_suffix_dupe(Path::new(candidate), tracked.clone()),
+                "{candidate}"
+            );
+        }
+        let mut grown = TrackedStemIndex::default();
+        assert!(!grown.is_same_stem_suffix_dupe(Path::new("/library/A-5.DNG")));
+        grown.insert(Path::new("/library/A.DNG"));
+        assert!(grown.is_same_stem_suffix_dupe(Path::new("/library/A-5.DNG")));
+        assert!(!grown.is_same_stem_suffix_dupe(Path::new("/library/A.DNG")));
     }
 
     #[test]
