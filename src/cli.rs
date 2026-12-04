@@ -1062,6 +1062,9 @@ enum WorkflowCommand {
         about = "Resolve and hash-verify the uploaded HEIC replacement asset without deleting it"
     )]
     UploadedHeicDeletePlan(WorkflowDeleteUploadedHeicArgs),
+    /// Read-only: does iCloud still hold an earlier HEIC (by the prior
+    /// conversion's SHA-256) next to the current upload? Never deletes.
+    PriorHeicPlan(WorkflowPriorHeicPlanArgs),
     #[command(
         name = "delete-uploaded-heic",
         about = "Delete the uploaded HEIC replacement asset after hash-verifying its CloudKit resource"
@@ -1283,6 +1286,18 @@ struct WorkflowDeleteUploadedHeicArgs {
     asset_id: String,
     #[arg(long, value_name = "PATH", help = "CloudKit delete session JSON")]
     session: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct WorkflowPriorHeicPlanArgs {
+    #[arg(long, value_name = "PATH")]
+    manifest: PathBuf,
+    #[arg(long)]
+    asset_id: String,
+    #[arg(long, value_name = "PATH", help = "CloudKit delete session JSON")]
+    session: PathBuf,
+    #[arg(long, value_name = "PATH", help = "Zone fingerprint index JSON")]
+    index: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -1856,6 +1871,7 @@ fn run_workflow<W: Write>(args: WorkflowArgs, writer: &mut W) -> Result<(), CliE
         WorkflowCommand::UploadedHeicDeletePlan(args) => {
             workflow_uploaded_heic_delete_plan(args, writer)
         }
+        WorkflowCommand::PriorHeicPlan(args) => workflow_prior_heic_plan(args, writer),
         WorkflowCommand::DeleteUploadedHeic(args) => workflow_delete_uploaded_heic(args),
         WorkflowCommand::IcloudpdLocalMirror(args) => workflow_icloudpd_local_mirror(args),
         WorkflowCommand::IcloudpdLocalMirrorProof(args) => {
@@ -11673,6 +11689,90 @@ fn workflow_uploaded_heic_delete_plan<W: Write>(
     let mut client = CloudKitDeleteClient::new(transport);
     let resolved = client.resolve_uploaded_heic_asset(&session, &request)?;
     serde_json::to_writer_pretty(&mut *writer, &resolved)?;
+    writeln!(writer)?;
+    Ok(())
+}
+
+/// Read-only duplicate check. Candidates come from the zone index (HEIC
+/// resources with the prior conversion's size); each is accepted only when the
+/// downloaded bytes hash to the prior conversion's SHA-256. Sends no mutation.
+fn workflow_prior_heic_plan<W: Write>(
+    args: WorkflowPriorHeicPlanArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    const MAX_CANDIDATES: usize = 4;
+    let manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
+    let record = manifest
+        .get(&args.asset_id)
+        .map_err(crate::workflow::WorkflowError::from)?;
+    let current = uploaded_heic_delete_request(&manifest, &args.asset_id)?;
+    let prior = record.proofs.get("prior_heic").ok_or_else(|| {
+        crate::workflow::WorkflowError::MissingProof {
+            asset_id: args.asset_id.clone(),
+            proof_key: "prior_heic".to_string(),
+        }
+    })?;
+    let prior_sha = prior
+        .get("heic_sha256")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let prior_size = prior
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let index_value: serde_json::Value = serde_json::from_slice(&fs::read(&args.index)?)?;
+    let index: crate::reresolve::ZoneFingerprintIndex = serde_json::from_value(
+        index_value
+            .get("index")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )?;
+    let session = load_cloudkit_delete_session(&args.session)?;
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    let current_live = client
+        .resolve_uploaded_heic_asset(&session, &current)
+        .is_ok();
+    let mut checked = 0_usize;
+    let mut candidates = 0_usize;
+    let mut proven = 0_usize;
+    let mut errors: Vec<String> = Vec::new();
+    for resource in index.resources.iter().filter(|resource| {
+        resource.kind == crate::reresolve::IndexedResourceKind::Heic
+            && resource.size_bytes == prior_size
+            && resource.record_name != current.uploaded_asset_id
+    }) {
+        candidates += 1;
+        if checked >= MAX_CANDIDATES {
+            continue;
+        }
+        checked += 1;
+        let request = crate::upload::CloudKitUploadedHeicResolveRequest {
+            uploaded_asset_id: resource.record_name.clone(),
+            expected_heic_sha256: prior_sha.clone(),
+            expected_size_bytes: prior_size,
+            database_scope: current.database_scope,
+            zone_name: current.zone_name.clone(),
+            owner_record_name: current.owner_record_name.clone(),
+        };
+        match client.resolve_uploaded_heic_asset(&session, &request) {
+            Ok(_) => proven += 1,
+            Err(error) => errors.push(error.to_string().chars().take(120).collect::<String>()),
+        }
+    }
+    serde_json::to_writer_pretty(
+        &mut *writer,
+        &serde_json::json!({
+            "asset_id": args.asset_id,
+            "current_upload_live": current_live,
+            "prior_size_bytes": prior_size,
+            "index_candidates_by_size": candidates,
+            "candidates_hash_checked": checked,
+            "prior_copy_proven_in_zone": proven,
+            "check_errors": errors,
+        }),
+    )?;
     writeln!(writer)?;
     Ok(())
 }
