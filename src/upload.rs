@@ -2636,6 +2636,18 @@ impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
         page_size: u64,
         max_pages: u64,
     ) -> Result<ZoneFingerprintScan, UploadError> {
+        self.scan_zone_fingerprints_in_list(session, page_size, max_pages, None)
+    }
+
+    /// Like `scan_zone_fingerprints`, over another CloudKit asset list (for a
+    /// read-only census of hidden or recently deleted photos).
+    pub fn scan_zone_fingerprints_in_list(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        page_size: u64,
+        max_pages: u64,
+        record_type: Option<&str>,
+    ) -> Result<ZoneFingerprintScan, UploadError> {
         if page_size == 0 || max_pages == 0 {
             return Err(UploadError::InvalidCloudKitOriginalAssetRequest(
                 "fingerprint zone scan requires a positive page size and max_pages",
@@ -2650,12 +2662,15 @@ impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
                 scan.complete = false;
                 return Ok(scan);
             }
-            let payload = cloudkit_original_asset_query_payload(
+            let mut payload = cloudkit_original_asset_query_payload(
                 start_rank,
                 page_size,
                 continuation_marker.as_deref(),
                 &session.zone,
             );
+            if let Some(record_type) = record_type {
+                payload["query"]["recordType"] = Value::String(record_type.to_string());
+            }
             let response = match self.transport.post_records_query(session, payload) {
                 Ok(response) => response,
                 Err(error) if is_cloudkit_zone_busy(&error) => {

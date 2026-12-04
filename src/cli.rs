@@ -1074,6 +1074,10 @@ enum WorkflowCommand {
     /// Needs the lane writer lease. Never touches iCloud or the NAS.
     #[command(name = "release-prior-heic-hold")]
     ReleasePriorHeicHold(WorkflowReleasePriorHeicHoldArgs),
+    /// Read-only live census: page one CloudKit asset list (visible, hidden
+    /// or recently deleted) and write the RAW resources found. Never mutates.
+    #[command(name = "zone-raw-census")]
+    ZoneRawCensus(WorkflowZoneRawCensusArgs),
     #[command(
         name = "delete-uploaded-heic",
         about = "Delete the uploaded HEIC replacement asset after hash-verifying its CloudKit resource"
@@ -1324,6 +1328,28 @@ struct WorkflowPriorHeicPlanArgs {
         help = "Look in the own private PrimarySync zone (main library) instead of the upload's zone"
     )]
     primary_sync: bool,
+}
+
+#[derive(Debug, Args)]
+struct WorkflowZoneRawCensusArgs {
+    #[arg(long, value_name = "PATH", help = "CloudKit delete session JSON")]
+    session: PathBuf,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Lane monitor config; binds the session"
+    )]
+    monitor_config: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    own_account_session: Option<PathBuf>,
+    #[arg(long, value_parser = ["visible", "hidden", "deleted"], default_value = "visible")]
+    list: String,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Where to write the RAW resources JSON"
+    )]
+    out: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -1925,6 +1951,7 @@ fn run_workflow<W: Write>(args: WorkflowArgs, writer: &mut W) -> Result<(), CliE
         WorkflowCommand::ReleasePriorHeicHold(args) => {
             workflow_release_prior_heic_hold(args, writer)
         }
+        WorkflowCommand::ZoneRawCensus(args) => workflow_zone_raw_census(args, writer),
         WorkflowCommand::DeleteUploadedHeic(args) => workflow_delete_uploaded_heic(args),
         WorkflowCommand::IcloudpdLocalMirror(args) => workflow_icloudpd_local_mirror(args),
         WorkflowCommand::IcloudpdLocalMirrorProof(args) => {
@@ -12011,6 +12038,63 @@ fn workflow_delete_prior_heic<W: Write>(
     save_manifest_changes(&with_intent, &confirmed, &plan.manifest)?;
     report["executed"] = serde_json::Value::Bool(true);
     serde_json::to_writer_pretty(&mut *writer, &report)?;
+    writeln!(writer)?;
+    Ok(())
+}
+
+fn workflow_zone_raw_census<W: Write>(
+    args: WorkflowZoneRawCensusArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    let mut session = load_cloudkit_delete_session(&args.session)?;
+    if let Some(config_path) = &args.monitor_config {
+        let config = MonitorConfig::load(config_path)?;
+        if let Some(library) = &config.library {
+            session = session.bound_to(library)?;
+        }
+    }
+    let record_type = match args.list.as_str() {
+        "hidden" => Some("CPLAssetAndMasterHiddenByAssetDate"),
+        "deleted" => Some("CPLAssetAndMasterDeletedByExpungedDate"),
+        _ => None,
+    };
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    let scan = client.scan_zone_fingerprints_in_list(&session, 200, 2_000, record_type)?;
+    let mut raw_records = std::collections::BTreeSet::new();
+    let mut heic_records = std::collections::BTreeSet::new();
+    let mut raw_resources = Vec::new();
+    for resource in &scan.resources {
+        if resource.is_raw {
+            raw_records.insert(resource.record_name.clone());
+            raw_resources.push(serde_json::json!({
+                "record_name": resource.record_name,
+                "size_bytes": resource.size_bytes,
+                "file_checksum": resource.file_checksum.as_ref().or(resource.fingerprint.as_ref()),
+            }));
+        } else {
+            heic_records.insert(resource.record_name.clone());
+        }
+    }
+    let summary = serde_json::json!({
+        "list": args.list,
+        "complete": scan.complete,
+        "zone_busy": scan.zone_busy,
+        "records_scanned": scan.records_scanned,
+        "pages_read": scan.pages_read,
+        "raw_resources": raw_resources.len(),
+        "records_with_raw": raw_records.len(),
+        "records_with_heic": heic_records.len(),
+    });
+    let mut file = fs::File::create(&args.out)?;
+    serde_json::to_writer(
+        &mut file,
+        &serde_json::json!({"summary": summary, "raw": raw_resources}),
+    )?;
+    serde_json::to_writer_pretty(&mut *writer, &summary)?;
     writeln!(writer)?;
     Ok(())
 }
