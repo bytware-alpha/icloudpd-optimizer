@@ -1304,6 +1304,12 @@ struct WorkflowPriorHeicPlanArgs {
         help = "Lane monitor config; binds the session to its library"
     )]
     monitor_config: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Private PrimarySync session that registers the own account"
+    )]
+    own_account_session: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -11711,7 +11717,7 @@ fn workflow_prior_heic_plan<W: Write>(
     let record = manifest
         .get(&args.asset_id)
         .map_err(crate::workflow::WorkflowError::from)?;
-    let current = uploaded_heic_delete_request(&manifest, &args.asset_id)?;
+    let mut current = uploaded_heic_delete_request(&manifest, &args.asset_id)?;
     let prior = record.proofs.get("prior_heic").ok_or_else(|| {
         crate::workflow::WorkflowError::MissingProof {
             asset_id: args.asset_id.clone(),
@@ -11734,11 +11740,18 @@ fn workflow_prior_heic_plan<W: Write>(
             .cloned()
             .unwrap_or(serde_json::Value::Null),
     )?;
+    if let Some(own) = &args.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
     let mut session = load_cloudkit_delete_session(&args.session)?;
     if let Some(config_path) = &args.monitor_config {
         let config = MonitorConfig::load(config_path)?;
         if let Some(library) = &config.library {
             session = session.bound_to(library)?;
+            // The lane's library is the authority for where to look.
+            current.database_scope = library.database_scope;
+            current.zone_name = library.zone_name.clone();
+            current.owner_record_name = library.owner_record_name.clone();
         }
     }
     let transport = ReqwestCloudKitDeleteTransport::new()?;
