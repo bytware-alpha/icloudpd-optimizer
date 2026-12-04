@@ -1350,6 +1350,12 @@ struct WorkflowZoneRawCensusArgs {
         help = "Where to write the RAW resources JSON"
     )]
     out: PathBuf,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Also write a redacted per-record field dump"
+    )]
+    dump: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -12063,6 +12069,10 @@ fn workflow_zone_raw_census<W: Write>(
     };
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
+    if let Some(dump_path) = &args.dump {
+        let dump = client.dump_zone_list(&session, 200, 2_000, record_type)?;
+        serde_json::to_writer(fs::File::create(dump_path)?, &dump)?;
+    }
     let scan = client.scan_zone_fingerprints_in_list(&session, 200, 2_000, record_type)?;
     let mut raw_records = std::collections::BTreeSet::new();
     let mut heic_records = std::collections::BTreeSet::new();

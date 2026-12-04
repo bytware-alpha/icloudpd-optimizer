@@ -2697,6 +2697,80 @@ impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
         }
     }
 
+    /// Read only: page one CloudKit asset list with every field and return a
+    /// redacted per-record summary (scalar fields only; no owner names, no
+    /// encrypted fields, no resource URLs). For diagnosing counts.
+    pub fn dump_zone_list(
+        &mut self,
+        session: &CloudKitDeleteSession,
+        page_size: u64,
+        max_pages: u64,
+        record_type: Option<&str>,
+    ) -> Result<Vec<Value>, UploadError> {
+        let mut out = Vec::new();
+        let mut continuation_marker: Option<String> = None;
+        for _ in 0..max_pages {
+            let mut payload = cloudkit_original_asset_query_payload(
+                0,
+                page_size,
+                continuation_marker.as_deref(),
+                &session.zone,
+            );
+            if let Some(record_type) = record_type {
+                payload["query"]["recordType"] = Value::String(record_type.to_string());
+            }
+            if let Some(object) = payload.as_object_mut() {
+                object.remove("desiredKeys");
+            }
+            let response = self.transport.post_records_query(session, payload)?;
+            let records = response
+                .get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for record in &records {
+                let mut fields = Map::new();
+                if let Some(map) = record.get("fields").and_then(Value::as_object) {
+                    for (key, field) in map {
+                        let lower = key.to_ascii_lowercase();
+                        if lower.ends_with("enc") || lower.contains("owner") {
+                            continue;
+                        }
+                        let value = field.get("value");
+                        let kept = match value {
+                            Some(Value::Bool(_)) | Some(Value::Number(_)) => value.cloned(),
+                            Some(Value::String(text)) if text.len() <= 80 => value.cloned(),
+                            Some(Value::Object(object)) if lower.ends_with("res") => {
+                                Some(json!({"size": object.get("size")}))
+                            }
+                            Some(Value::Object(object)) if object.contains_key("recordName") => {
+                                Some(json!({"ref": object.get("recordName")}))
+                            }
+                            _ => None,
+                        };
+                        if let Some(kept) = kept {
+                            fields.insert(key.clone(), kept);
+                        }
+                    }
+                }
+                out.push(json!({
+                    "recordName": record.get("recordName"),
+                    "recordType": record.get("recordType"),
+                    "deleted": record.get("deleted"),
+                    "zoneName": record.get("zoneID").and_then(|zone| zone.get("zoneName")),
+                    "created": record.get("created").and_then(|c| c.get("timestamp")),
+                    "modified": record.get("modified").and_then(|c| c.get("timestamp")),
+                    "fields": fields,
+                }));
+            }
+            continuation_marker = parse_cloudkit_continuation_marker(&response)?;
+            if continuation_marker.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn confirm_resource_sha256(
         &mut self,
         session: &CloudKitDeleteSession,
