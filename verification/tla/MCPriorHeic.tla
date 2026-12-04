@@ -1,0 +1,3 @@
+---- MODULE MCPriorHeic ----
+EXTENDS PriorHeicDelete
+====

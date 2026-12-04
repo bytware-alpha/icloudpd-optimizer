@@ -1065,6 +1065,10 @@ enum WorkflowCommand {
     /// Read-only: does iCloud still hold an earlier HEIC (by the prior
     /// conversion's SHA-256) next to the current upload? Never deletes.
     PriorHeicPlan(WorkflowPriorHeicPlanArgs),
+    /// Delete exactly one hash-proven earlier HEIC copy, keeping the current
+    /// verified upload. Dry run unless --execute. Never touches the RAW.
+    #[command(name = "delete-prior-heic")]
+    DeletePriorHeic(WorkflowDeletePriorHeicArgs),
     #[command(
         name = "delete-uploaded-heic",
         about = "Delete the uploaded HEIC replacement asset after hash-verifying its CloudKit resource"
@@ -1313,6 +1317,17 @@ struct WorkflowPriorHeicPlanArgs {
 }
 
 #[derive(Debug, Args)]
+struct WorkflowDeletePriorHeicArgs {
+    #[command(flatten)]
+    plan: WorkflowPriorHeicPlanArgs,
+    #[arg(
+        long,
+        help = "Send the delete; without it only the plan is printed. Needs the lane writer lease"
+    )]
+    execute: bool,
+}
+
+#[derive(Debug, Args)]
 struct WorkflowIcloudpdLocalMirrorArgs {
     #[arg(long, value_name = "PATH")]
     manifest: PathBuf,
@@ -1469,6 +1484,8 @@ pub enum CliError {
     StateStore(#[from] AssetStateStoreError),
     #[error("workflow failed: {0}")]
     Workflow(#[from] WorkflowError),
+    #[error("prior HEIC delete refused: {message}")]
+    PriorHeicDelete { message: String },
     #[error("workflow target is unavailable")]
     WorkflowTargetUnavailable,
     #[error("conversion failed: {0}")]
@@ -1884,6 +1901,7 @@ fn run_workflow<W: Write>(args: WorkflowArgs, writer: &mut W) -> Result<(), CliE
             workflow_uploaded_heic_delete_plan(args, writer)
         }
         WorkflowCommand::PriorHeicPlan(args) => workflow_prior_heic_plan(args, writer),
+        WorkflowCommand::DeletePriorHeic(args) => workflow_delete_prior_heic(args, writer),
         WorkflowCommand::DeleteUploadedHeic(args) => workflow_delete_uploaded_heic(args),
         WorkflowCommand::IcloudpdLocalMirror(args) => workflow_icloudpd_local_mirror(args),
         WorkflowCommand::IcloudpdLocalMirrorProof(args) => {
@@ -11798,6 +11816,165 @@ fn workflow_prior_heic_plan<W: Write>(
             "check_errors": errors,
         }),
     )?;
+    writeln!(writer)?;
+    Ok(())
+}
+
+/// Deletes one earlier HEIC copy. Every link of `prior_heic::gate` must pass:
+/// the stored proofs (current HEIC verified by hash, visual checks and remote
+/// readback; earlier conversion archived; earlier upload evidenced; target not
+/// used by any asset) and the live proofs (current upload resolves by hash
+/// now; exactly one zone record resolves by the earlier SHA-256 and size).
+/// The intent is committed before the send, so a held writer lease stops the
+/// command before anything reaches iCloud. The asset state is not changed.
+fn workflow_delete_prior_heic<W: Write>(
+    args: WorkflowDeletePriorHeicArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    use crate::prior_heic;
+    const MAX_CANDIDATES: usize = 4;
+    let plan = args.plan;
+    let manifest = load_operational_manifest_for_asset(&plan.manifest, &plan.asset_id)?;
+    let record = manifest
+        .get(&plan.asset_id)
+        .map_err(crate::workflow::WorkflowError::from)?;
+    let prior = prior_heic::prior_heic(record);
+    let kept = prior_heic::current_upload(record);
+    let mut current = uploaded_heic_delete_request(&manifest, &plan.asset_id)?;
+    let index_value: serde_json::Value = serde_json::from_slice(&fs::read(&plan.index)?)?;
+    let index: crate::reresolve::ZoneFingerprintIndex = serde_json::from_value(
+        index_value
+            .get("index")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )?;
+    if let Some(own) = &plan.own_account_session {
+        crate::upload::register_own_account_from_primary_session(own)?;
+    }
+    let mut session = load_cloudkit_delete_session(&plan.session)?;
+    if let Some(config_path) = &plan.monitor_config {
+        let config = MonitorConfig::load(config_path)?;
+        if let Some(library) = &config.library {
+            session = session.bound_to(library)?;
+            current.database_scope = library.database_scope;
+            current.zone_name = library.zone_name.clone();
+            current.owner_record_name = library.owner_record_name.clone();
+        }
+    }
+    let transport = ReqwestCloudKitDeleteTransport::new()?;
+    let mut client = CloudKitDeleteClient::new(transport);
+    let newer_live_now = client
+        .resolve_uploaded_heic_asset(&session, &current)
+        .is_ok_and(|resolved| resolved.record_name == current.uploaded_asset_id);
+    let mut candidates = 0_usize;
+    let mut proven: Vec<crate::upload::UploadedHeicDeleteTarget> = Vec::new();
+    if let Some(prior) = &prior {
+        for resource in index.resources.iter().filter(|resource| {
+            resource.kind == crate::reresolve::IndexedResourceKind::Heic
+                && resource.size_bytes == prior.size_bytes
+                && resource.record_name != current.uploaded_asset_id
+        }) {
+            candidates += 1;
+            if candidates > MAX_CANDIDATES {
+                continue;
+            }
+            let request = crate::upload::CloudKitUploadedHeicResolveRequest {
+                uploaded_asset_id: resource.record_name.clone(),
+                expected_heic_sha256: prior.sha256.clone(),
+                expected_size_bytes: prior.size_bytes,
+                database_scope: current.database_scope,
+                zone_name: current.zone_name.clone(),
+                owner_record_name: current.owner_record_name.clone(),
+            };
+            if let Ok(target) = client.resolve_uploaded_heic_delete_target(&session, &request) {
+                proven.push(target);
+            }
+        }
+    }
+    let exactly_one = candidates <= MAX_CANDIDATES && proven.len() == 1;
+    let target_name = if exactly_one {
+        proven[0].resolved().record_name.clone()
+    } else {
+        String::new()
+    };
+    let hash_matches = exactly_one
+        && prior.as_ref().is_some_and(|prior| {
+            let resolved = proven[0].resolved();
+            resolved
+                .matched_heic_sha256
+                .eq_ignore_ascii_case(&prior.sha256)
+                && resolved.size_bytes == prior.size_bytes
+        });
+    let mut checks = prior_heic::stored_checks(&manifest, &plan.asset_id, &target_name);
+    checks.newer_live_now = newer_live_now;
+    checks.exactly_one_prior_copy = exactly_one;
+    checks.candidate_hash_matches_prior = hash_matches;
+    let decision = prior_heic::gate(&checks);
+    let mut report = serde_json::json!({
+        "asset_id": plan.asset_id,
+        "allowed": decision.is_ok(),
+        "held_by": decision.err(),
+        "index_candidates_by_size": candidates,
+        "prior_copies_proven": proven.len(),
+        "target_record_name": target_name,
+        "checks": checks,
+        "executed": false,
+    });
+    if !args.execute || decision.is_err() {
+        serde_json::to_writer_pretty(&mut *writer, &report)?;
+        writeln!(writer)?;
+        return Ok(());
+    }
+    let (Some(prior), Some(kept), Some(target)) = (prior, kept, proven.pop()) else {
+        return Err(CliError::PriorHeicDelete {
+            message: "gate passed without its inputs".to_string(),
+        });
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let intent = prior_heic::PriorHeicDeleteIntent {
+        schema_version: 1,
+        target_record_name: target.resolved().record_name.clone(),
+        target_record_change_tag: target.resolved().record_change_tag.clone(),
+        prior_heic_sha256: prior.sha256.clone(),
+        size_bytes: prior.size_bytes,
+        kept_uploaded_heic_asset_id: kept.uploaded_heic_asset_id.clone(),
+        kept_heic_sha256: kept.heic_sha256.clone(),
+        started_at_unix_seconds: now,
+    };
+    let mut with_intent = manifest.clone();
+    prior_heic::record_intent(&mut with_intent, &plan.asset_id, &checks, &intent).map_err(
+        |error| CliError::PriorHeicDelete {
+            message: error.to_string(),
+        },
+    )?;
+    // Fails (and sends nothing) while the lane monitor holds the writer lease.
+    save_manifest_changes(&manifest, &with_intent, &plan.manifest)?;
+    let outcome = client.delete_uploaded_heic(&session, &target)?;
+    let mut confirmed = with_intent.clone();
+    prior_heic::record_confirmed_delete(
+        &mut confirmed,
+        &plan.asset_id,
+        &prior_heic::PriorHeicDeleteProof {
+            schema_version: 1,
+            deleted_record_name: outcome.record_name,
+            old_record_change_tag: intent.target_record_change_tag.clone(),
+            confirmed_deleted_change_tag: outcome.record_change_tag,
+            prior_heic_sha256: intent.prior_heic_sha256.clone(),
+            size_bytes: intent.size_bytes,
+            kept_uploaded_heic_asset_id: intent.kept_uploaded_heic_asset_id.clone(),
+            kept_heic_sha256: intent.kept_heic_sha256.clone(),
+            deleted_at_unix_seconds: now,
+        },
+    )
+    .map_err(|error| CliError::PriorHeicDelete {
+        message: error.to_string(),
+    })?;
+    save_manifest_changes(&with_intent, &confirmed, &plan.manifest)?;
+    report["executed"] = serde_json::Value::Bool(true);
+    serde_json::to_writer_pretty(&mut *writer, &report)?;
     writeln!(writer)?;
     Ok(())
 }

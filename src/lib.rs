@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod monitor;
 pub mod nas_index;
 pub mod operation_hold;
+pub mod prior_heic;
 pub mod proof;
 pub mod reconciliation;
 pub mod reresolve;

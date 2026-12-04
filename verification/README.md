@@ -34,3 +34,17 @@ Single-photo hold (Resolve step with a bad asset; `BadNeverDeleted`,
   2,275,182 distinct, depth 51, no errors.
 - `MCBlocking.cfg` (old behavior: one bad asset fails the batch): TLC finds a
   liveness counter-example, as intended.
+
+Earlier-HEIC copy delete (`src/prior_heic.rs`, `workflow delete-prior-heic`),
+added 2026-12-03, not yet run against iCloud:
+- Kani: `prior_heic::gate` allows iff all 13 links pass (all 2^13 inputs), a
+  refusal names a link that really failed, and the stored proofs alone never
+  authorize (the three live hash proofs are required).
+- `tools/check-delete-paths.sh` unchanged and passing: the command reuses the
+  hash-resolved uploaded-HEIC target and sender, no new `records/modify` call.
+- TLA+ `tla/PriorHeicDelete.tla`: `MCPriorHeic.cfg` (2 assets, 1 crash)
+  12,096 states / 2,836 distinct, depth 12, safety + liveness, no errors;
+  `MCPriorHeicLarge.cfg` (3 assets, 2 crashes) 1,254,356 / 197,368, depth 18,
+  no errors. `MCPriorHeicGap.cfg` (`RawWaitsForReconcile = FALSE`, today's
+  monitor) finds `NoDuplicateAfterRawDelete` violated, as intended: the RAW
+  chain alone can delete a RAW while an earlier copy survives in iCloud.
