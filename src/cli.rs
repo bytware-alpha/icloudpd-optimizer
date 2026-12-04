@@ -1298,6 +1298,12 @@ struct WorkflowPriorHeicPlanArgs {
     session: PathBuf,
     #[arg(long, value_name = "PATH", help = "Zone fingerprint index JSON")]
     index: PathBuf,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Lane monitor config; binds the session to its library"
+    )]
+    monitor_config: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -11728,7 +11734,13 @@ fn workflow_prior_heic_plan<W: Write>(
             .cloned()
             .unwrap_or(serde_json::Value::Null),
     )?;
-    let session = load_cloudkit_delete_session(&args.session)?;
+    let mut session = load_cloudkit_delete_session(&args.session)?;
+    if let Some(config_path) = &args.monitor_config {
+        let config = MonitorConfig::load(config_path)?;
+        if let Some(library) = &config.library {
+            session = session.bound_to(library)?;
+        }
+    }
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
     let current_live = client
