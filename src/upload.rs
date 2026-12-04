@@ -2719,8 +2719,20 @@ impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
             if let Some(record_type) = record_type {
                 payload["query"]["recordType"] = Value::String(record_type.to_string());
             }
-            if let Some(object) = payload.as_object_mut() {
-                object.remove("desiredKeys");
+            if let Some(keys) = payload.get_mut("desiredKeys").and_then(Value::as_array_mut) {
+                for key in [
+                    "isDeleted",
+                    "isExpunged",
+                    "dateExpunged",
+                    "trashReason",
+                    "isHidden",
+                    "addedDate",
+                    "recordModificationDate",
+                    "itemType",
+                    "resJPEGFullFileType",
+                ] {
+                    keys.push(Value::String(key.to_string()));
+                }
             }
             let response = self.transport.post_records_query(session, payload)?;
             let records = response
