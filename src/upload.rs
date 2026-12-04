@@ -2720,7 +2720,12 @@ impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
             if let Some(record_type) = record_type {
                 payload["query"]["recordType"] = Value::String(record_type.to_string());
             }
-            if let Some(keys) = payload.get_mut("desiredKeys").and_then(Value::as_array_mut) {
+            if all_fields {
+                if let Some(object) = payload.as_object_mut() {
+                    object.remove("desiredKeys");
+                }
+            } else if let Some(keys) = payload.get_mut("desiredKeys").and_then(Value::as_array_mut)
+            {
                 for key in [
                     "isDeleted",
                     "isExpunged",
