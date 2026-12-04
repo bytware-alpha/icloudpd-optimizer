@@ -1356,6 +1356,10 @@ struct WorkflowZoneRawCensusArgs {
         help = "Also write a redacted per-record field dump"
     )]
     dump: Option<PathBuf>,
+    #[arg(long, help = "Dump every field (small pages)")]
+    dump_all_fields: bool,
+    #[arg(long, default_value_t = 2_000)]
+    dump_max_pages: u64,
 }
 
 #[derive(Debug, Args)]
@@ -12070,7 +12074,14 @@ fn workflow_zone_raw_census<W: Write>(
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
     if let Some(dump_path) = &args.dump {
-        let dump = client.dump_zone_list(&session, 200, 2_000, record_type)?;
+        let page_size = if args.dump_all_fields { 20 } else { 200 };
+        let dump = client.dump_zone_list(
+            &session,
+            page_size,
+            args.dump_max_pages,
+            record_type,
+            args.dump_all_fields,
+        )?;
         serde_json::to_writer(fs::File::create(dump_path)?, &dump)?;
     }
     let scan = client.scan_zone_fingerprints_in_list(&session, 200, 2_000, record_type)?;

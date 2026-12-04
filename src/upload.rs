@@ -2706,6 +2706,7 @@ impl<T: CloudKitOriginalAssetReadTransport> CloudKitDeleteClient<T> {
         page_size: u64,
         max_pages: u64,
         record_type: Option<&str>,
+        all_fields: bool,
     ) -> Result<Vec<Value>, UploadError> {
         let mut out = Vec::new();
         let mut continuation_marker: Option<String> = None;
