@@ -659,6 +659,48 @@ impl Manifest {
         Ok(record)
     }
 
+    /// After the earlier HEIC copy was deleted, a photo held at the local
+    /// mirror check returns to `upload_verified` so the normal chain (mirror,
+    /// eligibility, approval, delete) runs again from scratch. Only through
+    /// `prior_heic::hold_release_refusal`.
+    pub(crate) fn release_prior_heic_mirror_hold(
+        &mut self,
+        asset_id: &str,
+        released_at_unix_seconds: u64,
+    ) -> Result<&AssetRecord, ManifestError> {
+        reject_reserved_internal_proof(self.get(asset_id)?)?;
+        let record = self.get(asset_id)?;
+        if crate::prior_heic::hold_release_refusal(record).is_some() {
+            return Err(ManifestError::InvalidTransition {
+                asset_id: asset_id.to_string(),
+                from: record.state,
+                to: State::UploadVerified,
+            });
+        }
+        let updated_at = current_timestamp();
+        let record = self
+            .records
+            .get_mut(asset_id)
+            .ok_or_else(|| ManifestError::UnknownAsset {
+                asset_id: asset_id.to_string(),
+            })?;
+        let hold = record.proofs.remove("single_asset_check_hold");
+        record.proofs.remove("delete_eligibility");
+        record.proofs.remove("delete_approval");
+        record.proofs.remove("icloudpd_local_mirror");
+        record.proofs.insert(
+            crate::prior_heic::PRIOR_HEIC_HOLD_RELEASE_PROOF.to_string(),
+            serde_json::json!({
+                "schema_version": 1,
+                "released_at_unix_seconds": released_at_unix_seconds,
+                "released_hold": hold,
+            }),
+        );
+        record.state = State::UploadVerified;
+        record.updated_at = updated_at;
+        Ok(record)
+    }
+
     pub(crate) fn apply_original_asset_resolution_update(
         &mut self,
         asset_id: &str,

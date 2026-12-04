@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
 
 use crate::manifest::{AssetRecord, Manifest, State};
 
@@ -295,6 +296,100 @@ pub fn stored_checks(
         exactly_one_prior_copy: false,
         candidate_hash_matches_prior: false,
     }
+}
+
+/// Proof that the single-photo mirror hold was released after the earlier
+/// copy was deleted (keeps the released hold inside it).
+pub const PRIOR_HEIC_HOLD_RELEASE_PROOF: &str = "prior_heic_hold_release";
+/// Proof that a hash check found no earlier copy in the lane zone.
+pub const PRIOR_HEIC_ABSENT_PROOF: &str = "prior_heic_absent";
+
+/// True when a proof shows an earlier upload or shared move happened.
+pub fn has_earlier_upload_evidence(record: &AssetRecord) -> bool {
+    EARLIER_UPLOAD_EVIDENCE_PROOFS
+        .iter()
+        .any(|proof| record.proofs.contains_key(*proof))
+}
+
+/// The RAW-delete link: a photo with an earlier upload of unknown outcome
+/// waits until the earlier copy was deleted (confirmed) or proven absent.
+/// Photos with no earlier upload pass.
+pub fn earlier_copy_reconciled(record: &AssetRecord) -> bool {
+    !has_earlier_upload_evidence(record)
+        || record.proofs.contains_key(PRIOR_HEIC_DELETE_PROOF)
+        || record.proofs.contains_key(PRIOR_HEIC_ABSENT_PROOF)
+}
+
+/// Failures recorded before the hold release were all the local-mirror
+/// mismatch the earlier copy caused, so they no longer block auto approval.
+pub fn failures_cleared_by_prior_heic_release(record: &AssetRecord) -> bool {
+    let Some(released_at) = record
+        .proofs
+        .get(PRIOR_HEIC_HOLD_RELEASE_PROOF)
+        .and_then(|proof| proof.get("released_at_unix_seconds"))
+        .and_then(Value::as_u64)
+    else {
+        return false;
+    };
+    !record.failures.is_empty()
+        && record.failures.iter().all(|failure| {
+            failure.stage == "local_mirror"
+                && failure
+                    .recorded_at
+                    .trim_end_matches('Z')
+                    .parse::<f64>()
+                    .is_ok_and(|recorded_at| recorded_at <= released_at as f64)
+        })
+}
+
+/// The `<asset>.HEIC` next to the RAW holds exactly the earlier conversion
+/// whose iCloud copy was deleted (confirmed). Read only; the file is never
+/// changed. Only then may the mirror check look for the current HEIC elsewhere.
+pub fn sibling_holds_reconciled_prior_copy(record: &AssetRecord, sibling: &Path) -> bool {
+    if !record.proofs.contains_key(PRIOR_HEIC_DELETE_PROOF) {
+        return false;
+    }
+    let (Some(prior), Some(current)) = (prior_heic(record), current_upload(record)) else {
+        return false;
+    };
+    if prior.sha256.eq_ignore_ascii_case(&current.heic_sha256) {
+        return false;
+    }
+    std::fs::symlink_metadata(sibling)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .filter(|metadata| metadata.len() == prior.size_bytes)
+        .and_then(|_| crate::nas_index::sha256_file(sibling).ok())
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(&prior.sha256))
+}
+
+/// Why a hold release is refused, or `None` when the record may go back to
+/// `upload_verified` for a fresh mirror check.
+pub fn hold_release_refusal(record: &AssetRecord) -> Option<&'static str> {
+    if record.state != State::NeedsReview {
+        return Some("not needs_review");
+    }
+    if crate::operation_hold::remote_mutation_blocked(record) {
+        return Some("operation hold");
+    }
+    if record.proofs.contains_key("delete") {
+        return Some("delete proof present");
+    }
+    if !record.proofs.contains_key(PRIOR_HEIC_DELETE_PROOF) {
+        return Some("earlier copy delete not confirmed");
+    }
+    let stage = record
+        .proofs
+        .get("single_asset_check_hold")
+        .and_then(|hold| hold.get("stage"))
+        .and_then(Value::as_str);
+    if stage != Some("local_mirror") {
+        return Some("no local_mirror single-photo hold");
+    }
+    if current_upload(record).is_none() {
+        return Some("current upload proofs invalid");
+    }
+    None
 }
 
 /// Written before the delete is sent.
@@ -773,5 +868,121 @@ mod tests {
         let mut wrong = confirmed();
         wrong.confirmed_deleted_change_tag = String::new();
         assert!(record_confirmed_delete(&mut manifest, "a", &wrong).is_err());
+    }
+
+    fn held_after_prior_delete(asset_id: &str) -> AssetRecord {
+        let mut record = duplicate_record(asset_id, State::NeedsReview);
+        record.proofs.insert(
+            "single_asset_check_hold".into(),
+            json!({"stage": "local_mirror", "held_at_unix_seconds": 10}),
+        );
+        record
+            .proofs
+            .insert(PRIOR_HEIC_DELETE_PROOF.into(), json!({"schema_version": 1}));
+        record.failures.push(crate::manifest::FailureRecord {
+            stage: "local_mirror".into(),
+            message: "mirror mismatch".into(),
+            recorded_at: "100.5".into(),
+            kind: None,
+        });
+        record
+    }
+
+    #[test]
+    fn earlier_upload_waits_until_the_earlier_copy_is_reconciled() {
+        let mut record = duplicate_record("a", State::UploadVerified);
+        assert!(has_earlier_upload_evidence(&record));
+        assert!(!earlier_copy_reconciled(&record));
+        record
+            .proofs
+            .insert(PRIOR_HEIC_DELETE_PROOF.into(), json!({}));
+        assert!(earlier_copy_reconciled(&record));
+        let mut absent = duplicate_record("b", State::UploadVerified);
+        absent
+            .proofs
+            .insert(PRIOR_HEIC_ABSENT_PROOF.into(), json!({}));
+        assert!(earlier_copy_reconciled(&absent));
+        let mut plain = duplicate_record("c", State::UploadVerified);
+        for proof in EARLIER_UPLOAD_EVIDENCE_PROOFS {
+            plain.proofs.remove(proof);
+        }
+        assert!(earlier_copy_reconciled(&plain));
+    }
+
+    #[test]
+    fn hold_release_needs_the_confirmed_delete_and_a_mirror_hold() {
+        let record = held_after_prior_delete("a");
+        assert_eq!(hold_release_refusal(&record), None);
+
+        let mut no_delete = held_after_prior_delete("a");
+        no_delete.proofs.remove(PRIOR_HEIC_DELETE_PROOF);
+        assert!(hold_release_refusal(&no_delete).is_some());
+
+        let mut other_stage = held_after_prior_delete("a");
+        other_stage.proofs.insert(
+            "single_asset_check_hold".into(),
+            json!({"stage": "delete_recently_deleted"}),
+        );
+        assert!(hold_release_refusal(&other_stage).is_some());
+
+        let mut deleted = held_after_prior_delete("a");
+        deleted.proofs.insert("delete".into(), json!({}));
+        assert!(hold_release_refusal(&deleted).is_some());
+
+        let mut wrong_state = held_after_prior_delete("a");
+        wrong_state.state = State::Deleted;
+        assert!(hold_release_refusal(&wrong_state).is_some());
+    }
+
+    #[test]
+    fn release_returns_to_upload_verified_and_clears_only_mirror_failures() {
+        let mut manifest = manifest_with(vec![held_after_prior_delete("a")]);
+        let record = manifest.release_prior_heic_mirror_hold("a", 200).unwrap();
+        assert_eq!(record.state, State::UploadVerified);
+        assert!(!record.proofs.contains_key("single_asset_check_hold"));
+        assert!(record.proofs[PRIOR_HEIC_HOLD_RELEASE_PROOF]["released_hold"].is_object());
+        assert!(failures_cleared_by_prior_heic_release(record));
+        assert!(earlier_copy_reconciled(record));
+        // A second release is refused: the record is no longer held.
+        assert!(manifest.release_prior_heic_mirror_hold("a", 300).is_err());
+
+        let mut later = held_after_prior_delete("b");
+        later.failures.push(crate::manifest::FailureRecord {
+            stage: "upload".into(),
+            message: "x".into(),
+            recorded_at: "150".into(),
+            kind: None,
+        });
+        let mut manifest = manifest_with(vec![later]);
+        let record = manifest.release_prior_heic_mirror_hold("b", 200).unwrap();
+        assert!(!failures_cleared_by_prior_heic_release(record));
+    }
+
+    #[test]
+    fn sibling_is_skipped_only_when_it_is_the_deleted_earlier_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_bytes = b"earlier-conversion-bytes";
+        let sibling = dir.path().join("a.HEIC");
+        std::fs::write(&sibling, old_bytes).unwrap();
+        let old_sha = crate::nas_index::sha256_file(&sibling).unwrap();
+        let mut record = held_after_prior_delete("a");
+        record.proofs.insert(
+            PRIOR_HEIC_PROOF.into(),
+            json!({"heic_sha256": old_sha, "size_bytes": old_bytes.len()}),
+        );
+        assert!(sibling_holds_reconciled_prior_copy(&record, &sibling));
+        // The file is left as it was.
+        assert_eq!(std::fs::read(&sibling).unwrap(), old_bytes);
+
+        let mut unconfirmed = record.clone();
+        unconfirmed.proofs.remove(PRIOR_HEIC_DELETE_PROOF);
+        assert!(!sibling_holds_reconciled_prior_copy(&unconfirmed, &sibling));
+
+        std::fs::write(&sibling, b"earlier-conversion-bytez").unwrap();
+        assert!(!sibling_holds_reconciled_prior_copy(&record, &sibling));
+        assert!(!sibling_holds_reconciled_prior_copy(
+            &record,
+            &dir.path().join("missing.HEIC")
+        ));
     }
 }

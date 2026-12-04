@@ -1069,6 +1069,11 @@ enum WorkflowCommand {
     /// verified upload. Dry run unless --execute. Never touches the RAW.
     #[command(name = "delete-prior-heic")]
     DeletePriorHeic(WorkflowDeletePriorHeicArgs),
+    /// After the earlier HEIC copy was deleted, return a photo held at the
+    /// local mirror check to upload_verified for a fresh mirror check.
+    /// Needs the lane writer lease. Never touches iCloud or the NAS.
+    #[command(name = "release-prior-heic-hold")]
+    ReleasePriorHeicHold(WorkflowReleasePriorHeicHoldArgs),
     #[command(
         name = "delete-uploaded-heic",
         about = "Delete the uploaded HEIC replacement asset after hash-verifying its CloudKit resource"
@@ -1314,6 +1319,21 @@ struct WorkflowPriorHeicPlanArgs {
         help = "Private PrimarySync session that registers the own account"
     )]
     own_account_session: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Look in the own private PrimarySync zone (main library) instead of the upload's zone"
+    )]
+    primary_sync: bool,
+}
+
+#[derive(Debug, Args)]
+struct WorkflowReleasePriorHeicHoldArgs {
+    #[arg(long, value_name = "PATH")]
+    manifest: PathBuf,
+    #[arg(long)]
+    asset_id: String,
+    #[arg(long, help = "Apply; without it only the decision is printed")]
+    execute: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1902,6 +1922,9 @@ fn run_workflow<W: Write>(args: WorkflowArgs, writer: &mut W) -> Result<(), CliE
         }
         WorkflowCommand::PriorHeicPlan(args) => workflow_prior_heic_plan(args, writer),
         WorkflowCommand::DeletePriorHeic(args) => workflow_delete_prior_heic(args, writer),
+        WorkflowCommand::ReleasePriorHeicHold(args) => {
+            workflow_release_prior_heic_hold(args, writer)
+        }
         WorkflowCommand::DeleteUploadedHeic(args) => workflow_delete_uploaded_heic(args),
         WorkflowCommand::IcloudpdLocalMirror(args) => workflow_icloudpd_local_mirror(args),
         WorkflowCommand::IcloudpdLocalMirrorProof(args) => {
@@ -11772,6 +11795,10 @@ fn workflow_prior_heic_plan<W: Write>(
             current.owner_record_name = library.owner_record_name.clone();
         }
     }
+    if args.primary_sync {
+        current.database_scope = crate::upload::CloudKitDatabaseScope::Private;
+        current.zone_name = "PrimarySync".to_string();
+    }
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
     let current_live = client
@@ -11834,6 +11861,11 @@ fn workflow_delete_prior_heic<W: Write>(
     use crate::prior_heic;
     const MAX_CANDIDATES: usize = 4;
     let plan = args.plan;
+    if args.execute && plan.primary_sync {
+        return Err(CliError::PriorHeicDelete {
+            message: "--primary-sync is read only; it cannot be used with --execute".to_string(),
+        });
+    }
     let manifest = load_operational_manifest_for_asset(&plan.manifest, &plan.asset_id)?;
     let record = manifest
         .get(&plan.asset_id)
@@ -11860,6 +11892,10 @@ fn workflow_delete_prior_heic<W: Write>(
             current.zone_name = library.zone_name.clone();
             current.owner_record_name = library.owner_record_name.clone();
         }
+    }
+    if plan.primary_sync {
+        current.database_scope = crate::upload::CloudKitDatabaseScope::Private;
+        current.zone_name = "PrimarySync".to_string();
     }
     let transport = ReqwestCloudKitDeleteTransport::new()?;
     let mut client = CloudKitDeleteClient::new(transport);
@@ -11974,6 +12010,41 @@ fn workflow_delete_prior_heic<W: Write>(
     })?;
     save_manifest_changes(&with_intent, &confirmed, &plan.manifest)?;
     report["executed"] = serde_json::Value::Bool(true);
+    serde_json::to_writer_pretty(&mut *writer, &report)?;
+    writeln!(writer)?;
+    Ok(())
+}
+
+fn workflow_release_prior_heic_hold<W: Write>(
+    args: WorkflowReleasePriorHeicHoldArgs,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    let manifest = load_operational_manifest_for_asset(&args.manifest, &args.asset_id)?;
+    let record = manifest
+        .get(&args.asset_id)
+        .map_err(crate::workflow::WorkflowError::from)?;
+    let refusal = crate::prior_heic::hold_release_refusal(record);
+    let mut report = serde_json::json!({
+        "asset_id": args.asset_id,
+        "allowed": refusal.is_none(),
+        "held_by": refusal,
+        "executed": false,
+    });
+    if args.execute && refusal.is_none() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let mut released = manifest.clone();
+        released
+            .release_prior_heic_mirror_hold(&args.asset_id, now)
+            .map_err(|error| CliError::PriorHeicDelete {
+                message: error.to_string(),
+            })?;
+        // Fails while the lane monitor holds the writer lease.
+        save_manifest_changes(&manifest, &released, &args.manifest)?;
+        report["executed"] = serde_json::Value::Bool(true);
+    }
     serde_json::to_writer_pretty(&mut *writer, &report)?;
     writeln!(writer)?;
     Ok(())

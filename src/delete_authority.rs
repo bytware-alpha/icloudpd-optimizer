@@ -43,6 +43,9 @@ pub enum ChainLink {
     DestinationMatch,
     /// The source is older than the configured minimum age (30 days).
     AgeRule,
+    /// A photo with an earlier upload of unknown outcome had its earlier
+    /// HEIC copy deleted (confirmed) or proven absent (`prior_heic`).
+    EarlierCopyReconciled,
     /// The uploaded HEIC was downloaded from iCloud just now with a hash match.
     RemoteHeicLive,
 }
@@ -57,6 +60,7 @@ pub struct ChainChecks {
     pub mirror_live: bool,
     pub destination_match: bool,
     pub age_rule: bool,
+    pub earlier_copy_reconciled: bool,
     pub remote_heic_live: bool,
 }
 
@@ -84,6 +88,8 @@ pub const fn gate(checks: ChainChecks) -> Gate {
         Gate::Refused(ChainLink::DestinationMatch)
     } else if !checks.age_rule {
         Gate::Refused(ChainLink::AgeRule)
+    } else if !checks.earlier_copy_reconciled {
+        Gate::Refused(ChainLink::EarlierCopyReconciled)
     } else if !checks.remote_heic_live {
         Gate::Refused(ChainLink::RemoteHeicLive)
     } else {
@@ -100,6 +106,7 @@ pub(crate) const fn stored_links_pass(checks: ChainChecks) -> bool {
         && checks.mirror_proof
         && checks.destination_match
         && checks.age_rule
+        && checks.earlier_copy_reconciled
 }
 
 fn refused(asset_id: &str, link: ChainLink) -> WorkflowError {
@@ -113,6 +120,9 @@ fn refused(asset_id: &str, link: ChainLink) -> WorkflowError {
             ChainLink::MirrorLive => "delete refused: the HEIC on the NAS is missing or changed",
             ChainLink::DestinationMatch => "delete refused: zone or owner mismatch",
             ChainLink::AgeRule => "delete refused: source is younger than the minimum age",
+            ChainLink::EarlierCopyReconciled => {
+                "delete refused: an earlier HEIC copy may still be in iCloud"
+            }
             ChainLink::RemoteHeicLive => "delete refused: the uploaded HEIC is not live in iCloud",
         },
     }
@@ -404,6 +414,7 @@ mod kani_proofs {
             mirror_live: kani::any(),
             destination_match: kani::any(),
             age_rule: kani::any(),
+            earlier_copy_reconciled: kani::any(),
             remote_heic_live: kani::any(),
         }
     }
@@ -419,6 +430,7 @@ mod kani_proofs {
             && checks.mirror_live
             && checks.destination_match
             && checks.age_rule
+            && checks.earlier_copy_reconciled
             && checks.remote_heic_live;
         assert_eq!(gate(checks) == Gate::Authorized, all);
     }
@@ -445,8 +457,11 @@ mod kani_proofs {
                     stored_links_pass_prefix(checks, 5) && !checks.destination_match
                 }
                 ChainLink::AgeRule => stored_links_pass_prefix(checks, 6) && !checks.age_rule,
+                ChainLink::EarlierCopyReconciled => {
+                    stored_links_pass_prefix(checks, 7) && !checks.earlier_copy_reconciled
+                }
                 ChainLink::RemoteHeicLive => {
-                    stored_links_pass_prefix(checks, 7) && !checks.remote_heic_live
+                    stored_links_pass_prefix(checks, 8) && !checks.remote_heic_live
                 }
             };
             assert!(failed);
@@ -462,6 +477,7 @@ mod kani_proofs {
             c.mirror_live,
             c.destination_match,
             c.age_rule,
+            c.earlier_copy_reconciled,
         ];
         let mut i = 0;
         while i < n {
@@ -480,6 +496,7 @@ mod kani_proofs {
         if stored_links_pass(checks) {
             assert!(checks.raw_on_nas && checks.heic_decodes && checks.readback_verified);
             assert!(checks.mirror_proof && checks.destination_match && checks.age_rule);
+            assert!(checks.earlier_copy_reconciled);
         }
     }
 
@@ -538,7 +555,9 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn checks_from(bits: u8) -> ChainChecks {
+    const ALL_LINKS: u16 = (1 << 9) - 1;
+
+    fn checks_from(bits: u16) -> ChainChecks {
         ChainChecks {
             raw_on_nas: bits & 1 != 0,
             heic_decodes: bits & 2 != 0,
@@ -548,20 +567,34 @@ mod tests {
             destination_match: bits & 32 != 0,
             age_rule: bits & 64 != 0,
             remote_heic_live: bits & 128 != 0,
+            earlier_copy_reconciled: bits & 256 != 0,
         }
     }
 
     #[test]
-    fn every_one_of_the_256_combinations_is_decided_correctly() {
-        for bits in 0..=u8::MAX {
-            assert_eq!(gate(checks_from(bits)) == Gate::Authorized, bits == u8::MAX);
+    fn every_one_of_the_512_combinations_is_decided_correctly() {
+        for bits in 0..=ALL_LINKS {
+            assert_eq!(
+                gate(checks_from(bits)) == Gate::Authorized,
+                bits == ALL_LINKS
+            );
         }
+    }
+
+    #[test]
+    fn an_unreconciled_earlier_copy_alone_refuses_the_delete() {
+        let checks = checks_from(ALL_LINKS & !256);
+        assert_eq!(
+            gate(checks),
+            Gate::Refused(ChainLink::EarlierCopyReconciled)
+        );
+        assert!(!stored_links_pass(checks));
     }
 
     proptest! {
         #[test]
-        fn only_the_full_chain_is_authorized(bits in any::<u8>()) {
-            prop_assert_eq!(gate(checks_from(bits)) == Gate::Authorized, bits == u8::MAX);
+        fn only_the_full_chain_is_authorized(bits in 0u16..=ALL_LINKS) {
+            prop_assert_eq!(gate(checks_from(bits)) == Gate::Authorized, bits == ALL_LINKS);
         }
 
         #[test]

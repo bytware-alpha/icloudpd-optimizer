@@ -48,3 +48,18 @@ added 2026-12-03, not yet run against iCloud:
   no errors. `MCPriorHeicGap.cfg` (`RawWaitsForReconcile = FALSE`, today's
   monitor) finds `NoDuplicateAfterRawDelete` violated, as intended: the RAW
   chain alone can delete a RAW while an earlier copy survives in iCloud.
+
+RAW-delete gate for earlier uploads (`delete_authority::ChainLink::EarlierCopyReconciled`),
+added 2026-12-03. This makes the monitor match `RawWaitsForReconcile = TRUE`
+(`MCPriorHeic.cfg`, `MCPriorHeicLarge.cfg`; re-run, no errors):
+- A record with earlier-upload evidence (`prior_upload`,
+  `prior_upload_effect_unknown`, `prior_shared_move_effect_unknown`) needs a
+  confirmed `prior_heic_delete` or a `prior_heic_absent` proof. Otherwise auto
+  approval blocks with `earlier_copy_unreconciled` and the stored precheck in
+  `prevalidate_approved_original_delete` refuses.
+- Kani: the delete gate now has 9 links (all 2^9 inputs); the unit tests check all 512
+  combinations.
+- `release-prior-heic-hold` returns a `local_mirror`-held photo to
+  `upload_verified` only after a confirmed `prior_heic_delete`. The mirror
+  check skips a `<asset>.HEIC` sibling only when its bytes hash to the deleted
+  earlier conversion. The sibling is read only and never changed.

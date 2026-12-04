@@ -5957,8 +5957,23 @@ fn icloudpd_local_mirror_download_path(
             ),
         })?;
     let candidate = raw_parent.join(format!("{asset_id}.HEIC"));
+    let sibling_is_reconciled_prior =
+        crate::prior_heic::sibling_holds_reconciled_prior_copy(record, &candidate);
     match fs::symlink_metadata(&candidate) {
-        Ok(_) => Ok(candidate),
+        Ok(_) if !sibling_is_reconciled_prior => Ok(candidate),
+        Ok(_) => {
+            // The sibling is the earlier conversion whose iCloud copy is gone.
+            // Leave it untouched; mirror the current HEIC from an exact copy
+            // or the mirror root instead.
+            if let Some(existing) = indexed_exact_heic_copy(record, uploaded_heic_sha256) {
+                return Ok(existing);
+            }
+            Ok(icloudpd_local_mirror_destination(
+                mirror_root,
+                asset_id,
+                uploaded_heic_sha256,
+            )?)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // Reuse an exact copy already anywhere on the NAS before writing one.
             if let Some(existing) = indexed_exact_heic_copy(record, uploaded_heic_sha256) {
@@ -10794,8 +10809,12 @@ fn auto_approval_block_reason_with(
     if !record.failures.is_empty()
         && !crate::workflow::failures_cleared_by_held_delete_release(record)
         && !crate::reresolve::failures_cleared_by_recheck(record)
+        && !crate::prior_heic::failures_cleared_by_prior_heic_release(record)
     {
         return Some("failure_history");
+    }
+    if !crate::prior_heic::earlier_copy_reconciled(record) {
+        return Some("earlier_copy_unreconciled");
     }
     let text = |proof: &str, field: &str| {
         record
@@ -21831,6 +21850,18 @@ printf '%s\n' "$workspace" >> '{}'
             ("raw_resources_not_all_hashed", |r| {
                 r.proofs.get_mut("original_asset").unwrap()["raw_resource_count"] = json!(2);
             }),
+            ("earlier_copy_unreconciled", |r| {
+                r.proofs.insert(
+                    "prior_upload_effect_unknown".to_string(),
+                    json!({"checkpoint": {}}),
+                );
+            }),
+            ("earlier_copy_unreconciled", |r| {
+                r.proofs.insert(
+                    "prior_shared_move_effect_unknown".to_string(),
+                    json!({"checkpoint": {}}),
+                );
+            }),
         ];
         for (expected, breaker) in cases {
             let tempdir = tempfile::tempdir().unwrap();
@@ -21859,6 +21890,85 @@ printf '%s\n' "$workspace" >> '{}'
                 "{expected}: a gate failure must never approve"
             );
         }
+    }
+
+    #[test]
+    fn mirror_skips_a_sibling_that_is_the_deleted_earlier_copy_without_touching_it() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let raw_dir = tempdir.path().join("raw");
+        let mirror_root = tempdir.path().join("mirror");
+        fs::create_dir_all(&raw_dir).unwrap();
+        let sibling = raw_dir.join("asset-a.HEIC");
+        fs::write(&sibling, b"earlier-heic").unwrap();
+        let old_sha = crate::nas_index::sha256_file(&sibling).unwrap();
+        let new_sha = "a".repeat(64);
+        let mut record = AssetRecord::new("asset-a", raw_dir.join("asset-a.DNG"));
+        record.proofs.insert(
+            "heic".to_string(),
+            json!({"heic_sha256": new_sha, "size_bytes": 99}),
+        );
+        record.proofs.insert(
+            "upload".to_string(),
+            json!({"uploaded_heic_sha256": new_sha, "uploaded_heic_asset_id": "new"}),
+        );
+        record.proofs.insert(
+            "prior_heic".to_string(),
+            json!({"heic_sha256": old_sha, "size_bytes": 12}),
+        );
+        let path = icloudpd_local_mirror_download_path(&record, &mirror_root, "asset-a", &new_sha)
+            .unwrap();
+        assert_eq!(
+            path, sibling,
+            "without a confirmed earlier delete the sibling is used"
+        );
+
+        record.proofs.insert(
+            crate::prior_heic::PRIOR_HEIC_DELETE_PROOF.to_string(),
+            json!({"schema_version": 1}),
+        );
+        let path = icloudpd_local_mirror_download_path(&record, &mirror_root, "asset-a", &new_sha)
+            .unwrap();
+        assert_ne!(path, sibling);
+        assert!(path.starts_with(&mirror_root));
+        assert_eq!(fs::read(&sibling).unwrap(), b"earlier-heic");
+    }
+
+    #[test]
+    fn earlier_upload_waits_for_the_duplicate_check_before_the_raw_delete() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut manifest = auto_gate_manifest(tempdir.path());
+        let mut record = manifest.get("asset-a").unwrap().clone();
+        record.proofs.insert(
+            "prior_shared_move_effect_unknown".to_string(),
+            json!({"checkpoint": {}}),
+        );
+        record.proofs.insert(
+            crate::prior_heic::PRIOR_HEIC_DELETE_PROOF.to_string(),
+            json!({"schema_version": 1}),
+        );
+        manifest.upsert_trusted(record);
+        assert_eq!(
+            auto_approval_block_reason_with(&manifest, "asset-a", false),
+            None,
+            "a confirmed earlier-copy delete lets the photo continue"
+        );
+        let (prepared, _) =
+            prepare_delete_item_with_policy("op", &BTreeSet::new(), true, &mut manifest, "asset-a")
+                .unwrap();
+        assert!(prepared.is_some());
+
+        // Approved, then the reconcile proof is gone: the gate itself refuses.
+        let mut record = manifest.get("asset-a").unwrap().clone();
+        assert_eq!(record.state, State::DeleteApproved);
+        record
+            .proofs
+            .remove(crate::prior_heic::PRIOR_HEIC_DELETE_PROOF);
+        manifest.upsert_trusted(record);
+        let refused = crate::workflow::prevalidate_approved_original_delete(&manifest, "asset-a");
+        assert!(matches!(
+            refused,
+            Err(crate::workflow::WorkflowError::DeleteNotSafe { .. })
+        ));
     }
 
     #[test]

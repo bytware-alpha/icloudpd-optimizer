@@ -1809,6 +1809,9 @@ pub fn prevalidate_approved_original_delete(
             .is_ok(),
         age_rule: stored.source_age_seconds >= stored.source_age.min_age_seconds
             && stored.source_age.min_age_seconds > 0,
+        earlier_copy_reconciled: crate::prior_heic::earlier_copy_reconciled(
+            manifest.get(asset_id)?,
+        ),
         remote_heic_live: false,
     };
     if !crate::delete_authority::stored_links_pass(checks) {
@@ -3924,6 +3927,7 @@ mod provenance_tests {
             mirror_live: false,
             destination_match: true,
             age_rule: true,
+            earlier_copy_reconciled: true,
             remote_heic_live: false,
         };
         PrevalidatedDelete {
