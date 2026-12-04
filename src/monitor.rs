@@ -1296,6 +1296,79 @@ pub struct MonitorStats {
     pub left_in_icloud_no_action_incomplete: u64,
     #[serde(default)]
     pub left_in_icloud_no_action_raw_gone: u64,
+    /// Live RAW count from the last complete zone scan: visible library,
+    /// Hidden album and Recently Deleted. `left_in_icloud` counts manifest
+    /// rows; this is what iCloud itself reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raws_in_icloud_live: Option<RawCensus>,
+}
+
+/// RAW-bearing records per CloudKit list, from one read-only census.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RawCensus {
+    pub scanned_at_unix_seconds: u64,
+    pub visible: u64,
+    pub hidden: Option<u64>,
+    pub recently_deleted: Option<u64>,
+    pub total: u64,
+}
+
+fn raw_census_path(config: &MonitorConfig) -> PathBuf {
+    leftover_fingerprint_index_path(config).with_file_name("zone-raw-census.json")
+}
+
+fn raw_records_in(scan: &crate::upload::ZoneFingerprintScan) -> u64 {
+    scan.resources
+        .iter()
+        .filter(|resource| resource.is_raw)
+        .map(|resource| resource.record_name.as_str())
+        .collect::<BTreeSet<_>>()
+        .len() as u64
+}
+
+/// Best effort and read only: after a complete visible scan, page the
+/// Hidden and Recently Deleted lists too and save the RAW counts for stats.
+fn record_raw_census(
+    config: &MonitorConfig,
+    session: &crate::upload::CloudKitDeleteSession,
+    client: &mut CloudKitDeleteClient<ReqwestCloudKitDeleteTransport>,
+    visible: &crate::upload::ZoneFingerprintScan,
+    started_unix_seconds: u64,
+) {
+    let mut list = |record_type: &str| {
+        client
+            .scan_zone_fingerprints_in_list(
+                session,
+                config.cloudkit_page_size,
+                config.cloudkit_max_pages,
+                Some(record_type),
+            )
+            .ok()
+            .filter(|scan| scan.complete)
+            .map(|scan| raw_records_in(&scan))
+    };
+    let hidden = list("CPLAssetAndMasterHiddenByAssetDate");
+    let recently_deleted = list("CPLAssetAndMasterDeletedByExpungedDate");
+    let visible = raw_records_in(visible);
+    let census = RawCensus {
+        scanned_at_unix_seconds: current_unix_seconds(),
+        visible,
+        hidden,
+        recently_deleted,
+        total: visible + hidden.unwrap_or(0) + recently_deleted.unwrap_or(0),
+    };
+    log_monitor_event("raw_census_recorded", started_unix_seconds, json!(census));
+    if let Ok(bytes) = serde_json::to_vec(&census) {
+        let path = raw_census_path(config);
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn load_raw_census(config: &MonitorConfig) -> Option<RawCensus> {
+    serde_json::from_slice(&fs::read(raw_census_path(config)).ok()?).ok()
 }
 
 /// `main` or `shared`, matching the purge tool's library label.
@@ -1873,6 +1946,7 @@ pub fn run_monitor_once(
     summary.left_in_icloud_no_action_raw_gone = leftover.no_action_raw_gone;
     stats.apply_scan(&summary);
     refresh_purge_totals(&mut stats, config);
+    stats.raws_in_icloud_live = load_raw_census(config);
     stats.save_atomic(&config.stats_path)?;
     log_monitor_event(
         "scan_finished",
@@ -7355,6 +7429,7 @@ fn ensure_no_action_fingerprint_classification(
     if !scan.complete {
         return Ok(());
     }
+    record_raw_census(config, &session, &mut client, &scan, started_unix_seconds);
     let index = crate::reresolve::ZoneFingerprintIndex::from_scanned(
         scan.complete,
         scan.records_scanned,
@@ -7456,6 +7531,9 @@ fn apply_zone_fingerprint_reresolve(
             "elapsed_seconds": current_unix_seconds().saturating_sub(started),
         }),
     );
+    if scan.complete {
+        record_raw_census(config, session, client, &scan, summary.started_unix_seconds);
+    }
 
     let url_by_key: std::collections::BTreeMap<(String, u64), url::Url> = scan
         .resources

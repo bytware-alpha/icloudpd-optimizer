@@ -63,3 +63,9 @@ added 2026-12-03. This makes the monitor match `RawWaitsForReconcile = TRUE`
   `upload_verified` only after a confirmed `prior_heic_delete`. The mirror
   check skips a `<asset>.HEIC` sibling only when its bytes hash to the deleted
   earlier conversion. The sibling is read only and never changed.
+
+Live RAW census (`workflow zone-raw-census`, `stats.raws_in_icloud_live`), added
+2026-12-03. This is read only. After each complete visible zone scan, the monitor
+also pages the Hidden and Recently Deleted lists and records the RAW-bearing record
+counts in `zone-raw-census.json`, which stats publish. `left_in_icloud` counts
+manifest rows, not iCloud.
